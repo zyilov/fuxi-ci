@@ -57,6 +57,28 @@ jobs:
           print('payload.py patched: stage kept')
           PY
           ln -sfn ../../../UniXNU-fuxi/os-profiles/$OS UniXNU/profiles/os/$OS
+          # CI: this image has no sensor file pack (/private/var/ngpu/sensors/pack.bin).
+          # The ADSP sensor_process crashes ~10 s after the sensors RPC attaches when it
+          # cannot read /vendor/etc/sensors/sns_reg_config, taking the whole ADSP down
+          # and with it the battery manager (battery % / charging state freeze). Stop
+          # after an empty pack instead of attaching.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('UniXNU-fuxi/package/SensorsRpc.c')
+          t = p.read_text()
+          pad8 = ' ' * 8
+          pad4 = ' ' * 4
+          old = '\n'.join([pad8 + 'c->pack_done = 1;', pad8 + 'c->status.stage = SsrStPack;',
+                           pad8 + 'c->phase = PhaseAttach;', pad8 + 'return 1;',
+                           pad4 + '}', pad4 + 'case PhaseAttach: return attach(c);'])
+          new = '\n'.join([pad8 + 'c->pack_done = 1;', pad8 + 'c->status.stage = SsrStPack;',
+                           pad8 + 'if (!c->pack.count) return stop(c, SsrStPack, 0, "no sensor file pack; not attaching so the ADSP sensor_process and the battery manager stay alive");',
+                           pad8 + 'c->phase = PhaseAttach;', pad8 + 'return 1;',
+                           pad4 + '}', pad4 + 'case PhaseAttach: return attach(c);'])
+          assert t.count(old) == 1, 'SensorsRpc.c PhasePack site not found'
+          p.write_text(t.replace(old, new, 1))
+          print('SensorsRpc.c patched: skip ADSP attach when the sensor pack is empty')
+          PY
       - name: fuxi 8+256 dram window
         working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27/uefi-fuxi
         run: |
