@@ -152,33 +152,58 @@ jobs:
           set -eux
           source ./env.sh
           mkdir -p work/ref
-          if [ ! -d work/ref/nm-unixnu ]; then
-            git clone https://github.com/UniXNU/NativeMetal.git work/ref/nm-unixnu
+          if [ ! -d work/ref/foxnm ]; then
+            git clone https://github.com/FoXLinne/NativeMetal.git work/ref/foxnm
           fi
-          git -C work/ref/nm-unixnu fetch origin || true
-          git -C work/ref/nm-unixnu checkout 677cdbbbf86035ee912ffb716b95d8339c5664fe
-          git -C work/ref/nm-unixnu log -1 --oneline
-          cp UniXNU-fuxi/ci/build-native-metal-plugin.py UniXNU/scripts/build-native-metal-plugin.py
-          python3 UniXNU/scripts/build-native-metal-plugin.py --target ios27 --source work/ref/nm-unixnu \
-            --out work/nm-unixnu-out/NativeAdrenoMetal.bundle --mesa-arm64e UniXNU/build/mesa-tu-ios27 \
-            --mesa-src UniXNU/.cache/mesa-work --work UniXNU/build/native-metal-v2-work-ios27 --no-seed-cache
-          cat work/nm-unixnu-out/bundle-receipt.json
+          git -C work/ref/foxnm checkout 3ecd503b7ec309c5a8fe9100212345f0791092fe
+          git -C work/ref/foxnm log -1 --oneline
+          git -C work/ref/foxnm apply -p1 "$W/UniXNU-fuxi/upstream-patches/NativeMetal.patch"
+          rm -rf work/nm-ios
+          cp -R "$W/UniXNU-fuxi/scripts/nativemetal" work/nm-ios
+          mkdir -p work/nm-ios/out work/nm-ios/out-fox work/nm-target-fox
+          export RUSTC_BOOTSTRAP=1
+          export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          export IPHONEOS_DEPLOYMENT_TARGET=27.0
+          /opt/homebrew/opt/rustup/bin/cargo +1.98.0 build --release -Z build-std=std,panic_unwind --target arm64e-apple-ios --manifest-path work/ref/foxnm/Cargo.toml -p native_metal_v2_ffi --target-dir work/nm-target-fox
+          ls -la work/nm-target-fox/arm64e-apple-ios/release/libnative_metal_v2_ffi.a
+          python3 work/nm-ios/build-fox.py
+          ls -la work/nm-ios/out-fox/NativeAdrenoMetal
+          B=work/nm-ios/out-fox/NativeAdrenoMetal.bundle
+          mkdir -p "$B"
+          python3 - <<'PY'
+          import plistlib
+          doc = {
+              'CFBundleIdentifier': 'org.blu-sharky.NativeAdrenoMetal',
+              'CFBundleExecutable': 'NativeAdrenoMetal',
+              'CFBundlePackageType': 'BNDL',
+              'CFBundleVersion': '1',
+              'CFBundleShortVersionString': '1',
+              'NSPrincipalClass': 'NativeAdrenoMetalDevice',
+              'LSMinimumSystemVersion': '27.0',
+              'MinimumOSVersion': '27.0',
+          }
+          open('work/nm-ios/out-fox/NativeAdrenoMetal.bundle/Info.plist', 'wb').write(plistlib.dumps(doc, fmt=plistlib.FMT_XML))
+          PY
+          cp work/nm-ios/out-fox/NativeAdrenoMetal "$B/NativeAdrenoMetal"
+          codesign --force --sign - --pagesize 4096 --identifier org.blu-sharky.NativeAdrenoMetal "$B"
+          codesign --verify --strict "$B"
+          H=$(codesign -dvvv "$B" 2>&1 | sed -n 's/^CDHash=//p' | head -n1)
+          echo "fox nm cdhash=$H"
+          [ -n "$H" ]
+          ln -sfn "$PWD/work/nm-ios/out-fox/NativeAdrenoMetal.bundle" work/nm-fox-bundle-link 2>/dev/null || true
+          mkdir -p work/nm-fox-out && rm -rf work/nm-fox-out/NativeAdrenoMetal.bundle && cp -R "$B" work/nm-fox-out/NativeAdrenoMetal.bundle
+          echo "$H" > work/nm-fox-out/cdhash.txt
           STAGE="UniXNU/out/fuxi/$OS/fuxi/payload/stage"
           P="$STAGE/EFI/UniXNU/Payloads"
           mkdir -p backup/round1000
           cp "$P/kernel.macho.gpuaddon" backup/round1000/gpuaddon.pre-nm
           cp "$P/kernel.macho.trustcache" backup/round1000/trustcache.pre-nm
           python3 UniXNU/scripts/addon-add-dir.py backup/round1000/gpuaddon.pre-nm "$P/kernel.macho.gpuaddon" \
-            addons/NativeAdrenoMetalNM.bundle work/nm-unixnu-out/NativeAdrenoMetal.bundle
-          H=$(python3 -c "import json;print(json.load(open('work/nm-unixnu-out/bundle-receipt.json'))['cdhash'])")
-          echo "nm cdhash=$H"
-          # New trustcache layout is a module bundle (count + offsets), so append a version-2
-          # module with the addon CDHash via the upstream helper instead of patching module 6.
+            addons/NativeAdrenoMetalNM.bundle work/nm-fox-out/NativeAdrenoMetal.bundle
           python3 UniXNU/scripts/trust-append-module.py backup/round1000/trustcache.pre-nm "$P/kernel.macho.trustcache" "$H"
           cd "$W"
           python3 UniXNU-fuxi/scripts/repack-bootimg-v4-payload.py \
             --boot work/boot-base.img --stage "$STAGE" --output work/boot-nm.img
-
       - name: audio hal addon
         continue-on-error: true
         working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27
@@ -245,6 +270,7 @@ jobs:
               print(s.decode(), 'at', k.find(s))
           PY
           sha256sum work/boot-final.img work/boot-nm.img work/boot-base.img
+          echo "fox nm cdhash: $(cat work/nm-fox-out/cdhash.txt 2>/dev/null || echo missing)"
       - name: upload boot artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -254,7 +280,7 @@ jobs:
           path: |
             /Users/kerfand/UniXNU-Fuxi-iOS27/work/boot-final.img
             /Users/kerfand/UniXNU-Fuxi-iOS27/work/boot-base.img
-            /Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-unixnu-out/bundle-receipt.json
+            /Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-fox-out/cdhash.txt
             /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/kernel/kernel.json
             /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/payload/payload.json
             /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/payload/stage/EFI/UniXNU/unixnu.toml
