@@ -1056,11 +1056,12 @@ jobs:
           text = ''.join(out)
           if not have_usb:
               raise SystemExit('no usb=1 or commented usb=1 line in board.toml kernel_args')
-          anchor = '  "data-persist=2",\n'
-          if '"data-reset=1",' not in text:
-              if anchor not in text:
-                  raise SystemExit('Expected "data-persist=2" in board.toml kernel_args')
-              text = text.replace(anchor, anchor + '  "data-reset=1",\n', 1)
+          args = tomllib.loads(text)['payload']['kernel_args']
+          if 'data-reset=1' not in args and 'data-reset=2' not in args:
+              m = re.search(r'(?m)^([ \t]*)"usb=1",\n', text)
+              if not m:
+                  raise SystemExit('cannot find active usb=1 line to anchor data-reset=1')
+              text = text[:m.end()] + m.group(1) + '"data-reset=1",\n' + text[m.end():]
           args = tomllib.loads(text)['payload']['kernel_args']
           if any(a.startswith('qcom-usb') for a in args):
               raise SystemExit('qcom-usb arg still active: ' + str(args))
