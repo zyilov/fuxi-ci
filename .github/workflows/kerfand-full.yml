@@ -164,8 +164,16 @@ jobs:
           export RUSTC_BOOTSTRAP=1
           export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
           export IPHONEOS_DEPLOYMENT_TARGET=27.0
-          /opt/homebrew/opt/rustup/bin/cargo +1.98.0 build --release -Z build-std=std,panic_unwind --target arm64e-apple-ios --manifest-path work/ref/foxnm/Cargo.toml -p native_metal_v2_ffi --target-dir work/nm-target-fox
+          /opt/homebrew/opt/rustup/bin/cargo +1.98.0 build --release -Z build-std=std,panic_unwind --target arm64e-apple-ios --manifest-path work/ref/foxnm/Cargo.toml -p native-metal-v2-ffi --target-dir work/nm-target-fox
           ls -la work/nm-target-fox/arm64e-apple-ios/release/libnative_metal_v2_ffi.a
+          ls -la UniXNU/build/mesa-tu-ios27/build.ninja UniXNU/.cache/mesa-work/meson.build
+          PATH="$W/UniXNU/.cache/mesa-venv/bin:$W/UniXNU/.cache/mesa-tools/bin:$PATH" ninja -C UniXNU/build/mesa-tu-ios27 \
+            src/freedreno/ir3/libfreedreno_ir3.a src/freedreno/isa/libir3encode.a src/freedreno/isa/libir3decode.a \
+            src/freedreno/common/libfreedreno_common.a src/freedreno/fdl/libfreedreno_layout.a src/compiler/nir/libnir.a \
+            src/compiler/isaspec/libisaspec.a src/compiler/libcompiler.a src/util/libmesa_util.a \
+            src/c11/impl/libmesa_util_c11.a src/util/libmesa_util_simd.a src/util/blake3/libblake3.a \
+            src/compiler/spirv/libvtn.a src/util/libxmlconfig.a
+          ls -la UniXNU/build/mesa-tu-ios27/src/freedreno/ir3/libfreedreno_ir3.a UniXNU/build/mesa-tu-ios27/src/compiler/nir/libnir.a
           python3 work/nm-ios/build-fox.py
           ls -la work/nm-ios/out-fox/NativeAdrenoMetal
           B=work/nm-ios/out-fox/NativeAdrenoMetal.bundle
@@ -187,7 +195,7 @@ jobs:
           cp work/nm-ios/out-fox/NativeAdrenoMetal "$B/NativeAdrenoMetal"
           codesign --force --sign - --pagesize 4096 --identifier org.blu-sharky.NativeAdrenoMetal "$B"
           codesign --verify --strict "$B"
-          H=$(codesign -dvvv "$B" 2>&1 | sed -n 's/^CDHash=//p' | head -n1)
+          H=$(codesign -dvvv "$B/NativeAdrenoMetal" 2>&1 | sed -n 's/^CDHash=//p' | head -n1)
           echo "fox nm cdhash=$H"
           [ -n "$H" ]
           ln -sfn "$PWD/work/nm-ios/out-fox/NativeAdrenoMetal.bundle" work/nm-fox-bundle-link 2>/dev/null || true
