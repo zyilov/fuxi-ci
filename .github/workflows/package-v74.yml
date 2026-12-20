@@ -261,8 +261,6 @@ jobs:
 
               'fuxi-ipa-data=1',
 
-              'fuxi-ipa-txstatus=0',
-
               # Thermal fix (2026-12-15): 手机发烫+死机根因
 
               # Freeze fix (2026-12-17): Venus 硬解挂死 -> 软解。与 -no_slto_panic 等长互换
@@ -276,8 +274,6 @@ jobs:
               'sched_preemption_disable_debug_mode=0',
 
               'interrupt-masked-debug-mode=0',
-
-              'offline-mobile-graphics-load=1',
 
               'disable-watchdogd=1',     # 让看门狗复活！死机自动复位，不用长按电源！
 
@@ -527,22 +523,33 @@ jobs:
               "            # Too large for the in-place run: relocate native __DATA to a fresh",
               "            # allocation AFTER the linkedit root is sealed (so its fixup sites",
               "            # match exactly one root).",
-              "            # ROUND60: the native kernel's data MUST be named __DATA — early",
-              "            # boot does getsegbyname('__DATA') and dies before console if it",
-              "            # finds the collection remainder instead. Collection leftover is",
-              "            # renamed __DATA_DIRTY.",
+              "            # ROUND62: keep the collection __DATA root name on the collection",
+              "            # (kext) data region and give the native kernel data a synthetic",
+              "            # __DATA_NATIVE root. XNU's fileset arm_vm_init derives the kext",
+              "            # prelink-data mapping from the native header:",
+              "            #   segKCDATAB = container __DATA start;",
+              "            #   segPRELINKDATAB = native __PRELINK_DATA (size-0 marker);",
+              "            #   segSizePRELINKDATA = segSizeKCDATA - (segPRELINKDATAB - segKCDATAB)",
+              "            # so it requires segKCDATAB <= segPRELINKDATAB and maps",
+              "            # [segPRELINKDATAB, segPRELINKDATAB + segSizePRELINKDATA).",
+              "            # With the native data owning __DATA (ROUND60), segKCDATAB sat at",
+              "            # the native data end and the kext RW data (collection remainder)",
+              "            # was never mapped: data abort at the first corecrypto kmod scan",
+              "            # (pc 0xad5d78c, far 0xb9bdd38). So keep __DATA = collection region,",
+              "            # put native data in __DATA_NATIVE, and pin __PRELINK_DATA to the",
+              "            # collection start so the derived size covers the kext data.",
               "            _daddr = self.allocate(_dseg['size'])",
               "            self.reserve('__DATA', _daddr)",
               "            if '__DATA' in self.roots:",
               "                _coll = self.roots.pop('__DATA')",
-              "                _coll['name'] = '__DATA_DIRTY'",
               "                _coll['maxprot'] = 3",
               "                _coll['initprot'] = 3",
-              "                self.roots['__DATA_DIRTY'] = _coll",
-              "            self.roots['__DATA'] = dict(_dseg, name='__DATA', va=_daddr,",
+              "                self.roots['__DATA'] = _coll",
+              "                self.reserve('__PRELINK_DATA', _coll['va'])",
+              "            self.roots['__DATA_NATIVE'] = dict(_dseg, name='__DATA_NATIVE', va=_daddr,",
               "                                       fileoff=_daddr - self.cache.base,",
               "                                       filesize=_dseg['size'], maxprot=3, initprot=3)",
-              "            print('LAYOUTMAP ROUND60 native __DATA owns name at %#x size %#x; collection -> __DATA_DIRTY' % (_daddr, _dseg['size']), file=_sys.stderr)",
+              "            print('LAYOUTMAP ROUND62 native __DATA -> __DATA_NATIVE at %#x size %#x; collection __DATA @ %#x; __PRELINK_DATA @ %#x' % (_daddr, _dseg['size'], self.roots['__DATA']['va'], self.placements['__PRELINK_DATA']), file=_sys.stderr)",
               "        info = self.roots['__PRELINK_INFO']",
               "        info['va'] = self.allocate(info['size'])",
               "        info['fileoff'] = info['va'] - cache.base",
