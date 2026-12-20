@@ -1040,7 +1040,7 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
           key: ${{ steps.data-seed-cache.outputs.cache-primary-key }}
-      - name: enable Apple USB device mode (usb=1 instead of qcom-usb-debug) + data reset
+      - name: [diag] enable qcom-usb-debug serial + data reset (instead of usb=1)
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
         run: |
@@ -1048,30 +1048,19 @@ jobs:
           import pathlib, tomllib, re
           p = pathlib.Path('board.toml')
           text = p.read_text()
-          lines = text.splitlines(keepends=True)
-          out = []; have_usb = False
-          for ln in lines:
-              s = ln.strip()
-              if s == '"qcom-usb-debug=1",' or s == '"qcom-usb-ctl=1",':
-                  continue
-              if re.match(r'^#\s*"usb=1",', s) and not have_usb:
-                  ind = ln[:len(ln) - len(ln.lstrip())]
-                  out.append(ind + '"usb=1",\n'); have_usb = True; continue
-              if s == '"usb=1",':
-                  have_usb = True
-              out.append(ln)
-          text = ''.join(out)
-          if not have_usb:
-              raise SystemExit('no usb=1 or commented usb=1 line in board.toml kernel_args')
+          m = re.search(r'(?m)^([ \t]*)"usb=1",\n', text)
+          if not m:
+              raise SystemExit('active usb=1 line not found in board.toml kernel_args')
+          text = text[:m.start()] + m.group(1) + '"qcom-usb-debug=1",\n' + m.group(1) + '"qcom-usb-ctl=1",\n' + text[m.end():]
           args = tomllib.loads(text)['payload']['kernel_args']
           if 'data-reset=1' not in args and 'data-reset=2' not in args:
-              m = re.search(r'(?m)^([ \t]*)"usb=1",\n', text)
-              if not m:
-                  raise SystemExit('cannot find active usb=1 line to anchor data-reset=1')
-              text = text[:m.end()] + m.group(1) + '"data-reset=1",\n' + text[m.end():]
+              m2 = re.search(r'(?m)^([ \t]*)"qcom-usb-ctl=1",\n', text)
+              if not m2:
+                  raise SystemExit('no qcom-usb-ctl anchor')
+              text = text[:m2.end()] + m2.group(1) + '"data-reset=1",\n' + text[m2.end():]
           args = tomllib.loads(text)['payload']['kernel_args']
-          if any(a.startswith('qcom-usb') for a in args):
-              raise SystemExit('qcom-usb arg still active: ' + str(args))
+          if any(a == 'usb=1' for a in args):
+              raise SystemExit('usb=1 still active')
           drop = ['interrupt-masked-debug-mode=0', 'sched_preemption_disable_debug_mode=0', 'cpufreq-boost-max-c=65',
                   '-no_slto_panic', 'fuxi-ipa-txstatus=0', 'log-wifi=1', 'vsync=60', 'lite=1', 'gpu-dcvs=1',
                   'use_contiguous_hint=0', 'thermal-ms=200']
@@ -1086,13 +1075,14 @@ jobs:
                   text = text2; removed.append(item)
           p.write_text(text)
           cmdline = ' '.join(tomllib.loads(text)['payload']['kernel_args'])
-          print('apple usb enabled: kernel_args=%d/1000 B, dropped=%s' % (len(cmdline), removed))
-          print('data-reset present:', 'data-reset=1' in cmdline, '| usb=1:', 'usb=1' in cmdline)
+          print('diag serial enabled: kernel_args=%d/1000 B, dropped=%s' % (len(cmdline), removed))
+          print('qcom-usb-debug:', 'qcom-usb-debug=1' in cmdline, '| qcom-usb-ctl:', 'qcom-usb-ctl=1' in cmdline, '| data-reset:', 'data-reset=1' in cmdline)
           if len(cmdline) >= 1000:
               raise SystemExit('kernel_args too long: %d' % len(cmdline))
-          if 'usb=1' not in cmdline:
-              raise SystemExit('usb=1 missing from kernel_args')
+          if 'qcom-usb-debug=1' not in cmdline or 'qcom-usb-ctl=1' not in cmdline:
+              raise SystemExit('qcom serial args missing: ' + cmdline)
           PY
+          grep -n 'usb=1\|qcom-usb' board.toml || true
           grep -n 'usb=1\|qcom-usb' board.toml || true
       - name: package-v74
         if: ${{ !inputs.root_image_only }}
