@@ -92,6 +92,23 @@ jobs:
           chmod +x UniXNU-fuxi/scripts/*.sh UniXNU-fuxi/scripts/*.py 2>/dev/null || true
           python3 ci/.github/scripts/apply-8plus256.py --root UniXNU-fuxi
           grep -n 'owned_memory_size\|first_lba\|last_lba\|size_mib' UniXNU-fuxi/board.toml
+      - name: fuxi sensor skip-attach patch (ADSP sensor_process / battery manager freeze fix)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('UniXNU-fuxi/package/SensorsRpc.c')
+          if not p.exists():
+              print('SensorsRpc.c not present in this tree; skip'); raise SystemExit(0)
+          t = p.read_text()
+          if 'not attaching so the ADSP sensor_process' in t:
+              print('SensorsRpc.c already patched'); raise SystemExit(0)
+          old = '        c->pack_done = 1;\n        c->status.stage = SsrStPack;\n        c->phase = PhaseAttach;'
+          new = '        c->pack_done = 1;\n        c->status.stage = SsrStPack;\n        if (!c->pack.count) return stop(c, SsrStPack, 0, "no sensor file pack; not attaching so the ADSP sensor_process and the battery manager stay alive");\n        c->phase = PhaseAttach;'
+          assert t.count(old) == 1, ('SensorsRpc.c anchor count', t.count(old))
+          p.write_text(t.replace(old, new, 1))
+          print('SensorsRpc.c patched: skip ADSP attach when the sensor pack is empty')
+          PY
       # Must checkout UniXNU BEFORE baseband overlay (step #5 patches devicetree.py emit list)
       - uses: actions/checkout@v4
         with:
@@ -1016,42 +1033,40 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
           key: ${{ steps.data-seed-cache.outputs.cache-primary-key }}
-      - name: enable usb debug serial mode
+      - name: enable Apple USB device mode (usb=1 instead of qcom-usb-debug) + data reset
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY'
-          import pathlib, tomllib
+          import pathlib, tomllib, re
           p = pathlib.Path('board.toml')
           text = p.read_text()
-          old = '  "usb=1",\n'
-          new = '  "qcom-usb-debug=1",\n  "qcom-usb-ctl=1",\n'
-          if old not in text:
-              raise SystemExit('Expected "usb=1" in board.toml kernel_args')
-          text = text.replace(old, new, 1)
-          # Force the one-shot data reset: without it the stale seed header makes
-          # the kernel skip cluster attach and the device never reaches SpringBoard.
+          lines = text.splitlines(keepends=True)
+          out = []; have_usb = False
+          for ln in lines:
+              s = ln.strip()
+              if s == '"qcom-usb-debug=1",' or s == '"qcom-usb-ctl=1",':
+                  continue
+              if re.match(r'^#\s*"usb=1",', s) and not have_usb:
+                  ind = ln[:len(ln) - len(ln.lstrip())]
+                  out.append(ind + '"usb=1",\n'); have_usb = True; continue
+              if s == '"usb=1",':
+                  have_usb = True
+              out.append(ln)
+          text = ''.join(out)
+          if not have_usb:
+              raise SystemExit('no usb=1 or commented usb=1 line in board.toml kernel_args')
           anchor = '  "data-persist=2",\n'
-          if anchor not in text:
-              raise SystemExit('Expected "data-persist=2" in board.toml kernel_args')
-          if '  "data-reset=1",\n' not in text:
+          if '"data-reset=1",' not in text:
+              if anchor not in text:
+                  raise SystemExit('Expected "data-persist=2" in board.toml kernel_args')
               text = text.replace(anchor, anchor + '  "data-reset=1",\n', 1)
-          # The 8+256 payload caps the kernel command line at 1000 bytes. Drop
-          # non-essential tuning args, in this order, until it fits again.
-          import re
-          drop = ['interrupt-masked-debug-mode=0',
-                  'cpufreq-boost-max-c=65',
-                  '-no_slto_panic',
-                  'sched_preemption_disable_debug_mode=0',
-                  # 2026-12-17: baseband step already removed the four above, so
-                  # usb_debug used to land at 1010/1000 with dropped=[]. These
-                  # extras free >=10 B without touching sheng-video / baseband /
-                  # thermal args.
-                  'fuxi-ipa-txstatus=0',
-                  'log-wifi=1',
-                  'vsync=60',
-                  'lite=1',
-                  'gpu-dcvs=1']
+          args = tomllib.loads(text)['payload']['kernel_args']
+          if any(a.startswith('qcom-usb') for a in args):
+              raise SystemExit('qcom-usb arg still active: ' + str(args))
+          drop = ['interrupt-masked-debug-mode=0', 'sched_preemption_disable_debug_mode=0', 'cpufreq-boost-max-c=65',
+                  '-no_slto_panic', 'fuxi-ipa-txstatus=0', 'log-wifi=1', 'vsync=60', 'lite=1', 'gpu-dcvs=1',
+                  'use_contiguous_hint=0', 'thermal-ms=200']
           removed = []
           for item in drop:
               cmdline = ' '.join(tomllib.loads(text)['payload']['kernel_args'])
@@ -1060,18 +1075,17 @@ jobs:
               pat = re.compile(r'[ \t]*"' + re.escape(item) + r'",\n')
               text2, n = pat.subn('', text, count=1)
               if n:
-                  text = text2
-                  removed.append(item)
+                  text = text2; removed.append(item)
           p.write_text(text)
           cmdline = ' '.join(tomllib.loads(text)['payload']['kernel_args'])
-          print('usb_debug enabled: kernel_args=%d/1000 B, dropped=%s' % (len(cmdline), removed))
-          print('data-reset present:', 'data-reset=1' in cmdline)
+          print('apple usb enabled: kernel_args=%d/1000 B, dropped=%s' % (len(cmdline), removed))
+          print('data-reset present:', 'data-reset=1' in cmdline, '| usb=1:', 'usb=1' in cmdline)
           if len(cmdline) >= 1000:
-              raise SystemExit('kernel_args too long with usb_debug: %d >= 1000' % len(cmdline))
-          if 'data-reset=1' not in cmdline:
-              raise SystemExit('data-reset=1 missing from kernel_args')
+              raise SystemExit('kernel_args too long: %d' % len(cmdline))
+          if 'usb=1' not in cmdline:
+              raise SystemExit('usb=1 missing from kernel_args')
           PY
-          grep -n 'qcom-usb-debug\|qcom-usb-ctl' board.toml
+          grep -n 'usb=1\|qcom-usb' board.toml || true
       - name: package-v74
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
