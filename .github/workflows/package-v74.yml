@@ -1040,7 +1040,7 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
           key: ${{ steps.data-seed-cache.outputs.cache-primary-key }}
-      - name: [diag] enable qcom-usb-debug serial + data reset (instead of usb=1)
+      - name: "diag: enable qcom-usb-debug serial + data reset (instead of usb=1)
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
         run: |
