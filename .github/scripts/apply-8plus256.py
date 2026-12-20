@@ -34,7 +34,7 @@ FIRST_LBA = "40879099"
 LAST_LBA = "61850618"
 DTS_OLD = "reg = <0x8 0xc0004000 0x2 0x00000000>;"
 DTS_NEW = "reg = <0x8 0xc0004000 0x1 0x3FFFB000>;"
-ZAP_SHA256 = "e940d474f755db3da655fcdd69a24c35d306e588b22121eb1505d7a5c132fe61"
+ZAP_SHA256 = "4d6dc27cd353e5833e18c7566e0d7f8d91e2357eb99dac1ff4915d7a581ed587"
 ZAP_BYTES = "12088"
 
 WATCHDOG_PANIC = ('\tif (policy_error) panic("sheng watchdog launch policy failed: %d", '
