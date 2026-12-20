@@ -154,6 +154,16 @@ def main():
             else:
                 board = board.replace(anchor, anchor + '  "cpufreq-boost-max-c=65",\n', 1)
                 changes.append("kernel_args: + cpufreq-boost-max-c=65")
+        # fox: trim non-essential args when upstream already fills the 1000 B budget
+        for item in ("-no_slto_panic", "interrupt-masked-debug-mode=0", "sched_preemption_disable_debug_mode=0", "kt_fixed_zones=120"):
+            cc = kernel_cmdline(board)
+            if cc is None or len(cc.encode()) <= 1000:
+                break
+            pat = re.compile(r'[ \t]*"' + re.escape(item) + r'",\r?\n')
+            b2, n = pat.subn('', board, count=1)
+            if n:
+                board = b2
+                changes.append("kernel_args: dropped %s to fit 1000 B" % item)
 
         cmdline = kernel_cmdline(board)
         if cmdline is not None:
