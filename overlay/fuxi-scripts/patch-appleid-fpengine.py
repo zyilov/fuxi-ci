@@ -1,33 +1,41 @@
 #!/usr/bin/env python3
-"""Patch Mrioosts build-appleid-userspace.py to add fpengine support (old + 2026-12-20 layout)."""
-import sys
-path = sys.argv[1]
-src = open(path).read()
-if '--fpengine-bin' in src:
-    print("OK: build-appleid-userspace.py already has fpengine support"); sys.exit(0)
+"""Patch Mrioosts build-appleid-userspace.py to add fpengine support.
 
+Mrioosts 版有 anisette stage（必须保留！）但没有 fpengine。
+我们在 anisette block 后面注入完整的 fpengine codesign + launchd plist + 引擎库 stage。
+"""
+import sys
+
+path = sys.argv[1]
+with open(path) as f:
+    src = f.read()
+
+# 1. argparse 加两个参数 (在 --anisetted-bin 后面)
 old_arg = """parser.add_argument('--anisetted-bin', type=Path, default=None, help='Prebuilt arm64e fuxi-anisetted executable (Redwood pure C++20 apple-auth)')"""
-if "parser.add_argument('--sapd-bin'" in src:
-    lines = src.split("\n"); out = []; done = False
-    for ln in lines:
-        out.append(ln)
-        if (not done) and "parser.add_argument('--sapd-bin'" in ln:
-            out.append("    parser.add_argument('--fpengine-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-fpengine executable (FairPlay/CoreADI signing engine)')")
-            done = True
-    if not done:
-        print("FAIL: cannot locate --sapd-bin argparse"); sys.exit(1)
-    src = "\n".join(out)
-elif old_arg in src:
-    new_arg = old_arg + """
+new_arg = old_arg + """
     parser.add_argument('--fpengine-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-fpengine executable (FairPlay/CoreADI signing engine)')
     parser.add_argument('--fp-engines-dir', type=Path, default=None, help='Optional directory containing libCoreADI.so / libstoreapi.so / libCoreFP.so / libCoreLSKD.so')"""
-    src = src.replace(old_arg, new_arg, 1)
-else:
-    print("FAIL: cannot locate --anisetted-bin argparse"); sys.exit(1)
 
-# fpengine stage, inserted at end of main() before report = {
-fp_stage = """    # FairPlay / CoreADI fpengine stage (injected; owns :6969)
-    if getattr(args, 'fpengine_bin', None) is not None:
+if old_arg not in src:
+    print("FAIL: cannot locate --anisetted-bin argparse")
+    sys.exit(1)
+src = src.replace(old_arg, new_arg)
+
+# 2. 在 anisette stage 结束后 + report 生成前，注入 fpengine stage
+old_block = """        job_path = daemons_dir / 'org.unixnu.fuxi.anisetted.plist'
+        job_path.write_bytes(plistlib.dumps(job))
+        directories['daemons'] = 'daemons'
+        files['daemons/org.unixnu.fuxi.anisetted.plist'] = hashlib.sha256(job_path.read_bytes()).hexdigest()
+
+    report = {"""
+
+new_block = """        job_path = daemons_dir / 'org.unixnu.fuxi.anisetted.plist'
+        job_path.write_bytes(plistlib.dumps(job))
+        directories['daemons'] = 'daemons'
+        files['daemons/org.unixnu.fuxi.anisetted.plist'] = hashlib.sha256(job_path.read_bytes()).hexdigest()
+
+    # FairPlay / CoreADI fpengine stage (injected from SadNut/Kerfand)
+    if args.fpengine_bin is not None:
         fp_src = args.fpengine_bin.expanduser().resolve()
         if not fp_src.is_file():
             raise SystemExit(f'Missing fuxi-fpengine binary: {fp_src}')
@@ -53,11 +61,16 @@ fp_stage = """    # FairPlay / CoreADI fpengine stage (injected; owns :6969)
         cdhashes['fuxi-fpengine'] = cdhash_of(fp_dst)
         directories['wifi-bin'] = 'bin'
         files['bin/fuxi-fpengine'] = hashlib.sha256(fp_dst.read_bytes()).hexdigest()
+
         daemons_dir = out / 'daemons'
         daemons_dir.mkdir(parents=True, exist_ok=True)
         fp_job = {
             'Label': 'org.unixnu.fuxi.fpengine',
-            'ProgramArguments': ['/usr/libexec/fuxi-fpengine', '--lib-dir', '/private/var/ngpu/fp-engines', '--adi-dir', '/private/var/db/fuxi-adi'],
+            'ProgramArguments': [
+                '/usr/libexec/fuxi-fpengine',
+                '--lib-dir', '/private/var/ngpu/fp-engines',
+                '--adi-dir', '/private/var/db/fuxi-adi',
+            ],
             'RunAtLoad': True,
             'KeepAlive': True,
             'ThrottleInterval': 5,
@@ -68,9 +81,24 @@ fp_stage = """    # FairPlay / CoreADI fpengine stage (injected; owns :6969)
         directories['daemons'] = 'daemons'
         files['daemons/org.unixnu.fuxi.fpengine.plist'] = hashlib.sha256(fp_job_path.read_bytes()).hexdigest()
 
-"""
-anchor = "\n    report = {\n"
-assert src.count(anchor) == 1, src.count(anchor)
-src = src.replace(anchor, "\n" + fp_stage + "    report = {\n", 1)
-open(path, "w").write(src)
-print("OK: build-appleid-userspace.py patched with fpengine support")
+    if args.fp_engines_dir is not None:
+        eng_src = args.fp_engines_dir.expanduser().resolve()
+        if not eng_src.is_dir():
+            raise SystemExit(f'Missing fp-engines directory: {eng_src}')
+        eng_dst = out / 'fp-engines'
+        shutil.copytree(eng_src, eng_dst)
+        directories['fp-engines'] = 'fp-engines'
+        for p in sorted(x for x in eng_dst.rglob('*') if x.is_file()):
+            files[f'fp-engines/{p.relative_to(eng_dst).as_posix()}'] = hashlib.sha256(p.read_bytes()).hexdigest()
+
+    report = {"""
+
+if old_block not in src:
+    print("FAIL: cannot locate anisette block end + report anchor")
+    sys.exit(1)
+src = src.replace(old_block, new_block)
+
+with open(path, 'w') as f:
+    f.write(src)
+
+print("OK: build-appleid-userspace.py patched — anisette + fpengine both present")
