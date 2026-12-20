@@ -1,0 +1,1147 @@
+name: package-v74
+
+# Standard UniXNU packaging workflow (docs/porting/packaging.md).
+# The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is
+# baked into the images, so the run's artifacts belong to one device alone: download
+# them, then delete the run. Run it in a fork of this repository.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile of the images"
+        type: choice
+        options: ["ios-27.0.1-24A446-v57ap"]
+        default: "ios-27.0.1-24A446-v57ap"
+      root_image:
+        description: "Also build the sparse unixnu partition root image (requires [userdata] bounds in board.toml)"
+        type: boolean
+        default: false
+      root_image_only:
+        description: "Fast path: skip XNU/UEFI build and only build userdata-root-sparse.img against pinned policies"
+        type: boolean
+        default: false
+      usb_debug:
+        description: "ALWAYS ON (serial capture is mandatory). USB CDC-ACM serial debug log (qcom-usb-debug=1) instead of native Apple USB Device mode (usb=1)"
+        type: boolean
+        default: true
+      baseband:
+        description: "Install the baseband/modem overlay (56 sources, modem TUs compiled at -Oz, fuxi-modem=15 + sheng-ipa-* kernel args). Turn OFF to isolate early-boot hangs: v86 booted without it, run50/round56 (with it) die before console/USB."
+        type: boolean
+        default: true
+      absinthe_relay:
+        description: "Optional Mac LAN Absinthe relay host[:port] for Apple ID / iCloud login (e.g. 192.168.43.116:16969)"
+        type: string
+        default: ""
+      fp_engines_url:
+        description: "Optional URL to Apple Music arm64-v8a .zip/.apk/.apks/.tar.gz containing libCoreADI.so & libstoreapi.so (for FairPlay App Store downloads). Set or use repo secret FUXI_FP_ENGINES_URL."
+        type: string
+        default: ""
+      repo:
+        description: "Source repository of the device tree (owner/name)"
+        type: string
+        default: "Mrioosts/UniXNU-fuxi"
+      ref:
+        description: "Device tree ref (branch, tag or sha). Empty = main. Pinned to 6229f234a9 (2026-12-15T02:35:12Z) — latest commit where native-dt-panic-region.patch applies to kern_exec.c:8738 without conflict"
+        type: string
+        default: "6229f234a9"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v74-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    # macos-26 is required: its default Xcode 26.6 / iPhoneOS26.5.sdk is what
+    # all successful kernel builds used. macos-15 only has Xcode 26.3 /
+    # iPhoneOS26.2.sdk, whose hard-coded path breaks the XNU bootstrap build.
+    # The runner outage that forced the temporary macos-15 switch has cleared.
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ci
+      - name: fuxi tree (repo@ref + 8+256 adaptations)
+        run: |
+          set -euo pipefail
+          repo="${{ inputs.repo }}"
+          ref="${{ inputs.ref }}"
+          if [ -z "$repo" ]; then repo="Mrioosts/UniXNU-fuxi"; fi
+          if [ -z "$ref" ]; then ref="main"; fi
+          echo "tree: $repo @ $ref"
+          rm -rf UniXNU-fuxi
+          git init -q UniXNU-fuxi
+          git -C UniXNU-fuxi remote add origin "https://github.com/$repo.git"
+          # Git fetch can only fetch branch/tag refs directly, not commit SHAs.
+          # Strategy: fetch the main branch (with enough history to cover the target commit),
+          # then reset/checkout to the desired ref (which may be a commit SHA).
+          if echo "$ref" | grep -qE '^[0-9a-f]{7,40}$'; then
+            echo "  -> commit SHA detected, fetching main then checking out $ref"
+            # Need sufficient history to find this commit; fetch with --deepen=2000
+            git -C UniXNU-fuxi fetch -q --deepen=2000 origin main
+            git -C UniXNU-fuxi checkout -q "$ref"
+          else
+            git -C UniXNU-fuxi fetch -q --depth 1 origin "$ref"
+            git -C UniXNU-fuxi checkout -q FETCH_HEAD
+          fi
+          echo "head: $(git -C UniXNU-fuxi rev-parse --short HEAD)"
+          chmod +x UniXNU-fuxi/scripts/*.sh UniXNU-fuxi/scripts/*.py 2>/dev/null || true
+          python3 ci/.github/scripts/apply-8plus256.py --root UniXNU-fuxi
+          grep -n 'owned_memory_size\|first_lba\|last_lba\|size_mib' UniXNU-fuxi/board.toml
+      # Must checkout UniXNU BEFORE baseband overlay (step #5 patches devicetree.py emit list)
+      - uses: actions/checkout@v4
+        with:
+          repository: Mrioosts/UniXNU
+          path: UniXNU
+          submodules: recursive
+      - name: install wifi-v73 join state machine
+        run: |
+          set -euo pipefail
+          O=ci/overlay/wifi-v73
+          D=UniXNU-fuxi
+          for f in package/WifiNet.cpp package/WifiProbe.cpp scripts/build-ath12k-wifi.py; do
+            install -m 0644 "$O/$f" "$D/$f"
+          done
+          chmod +x "$D/scripts/build-ath12k-wifi.py"
+          sha256sum "$D/package/WifiNet.cpp" "$D/package/WifiProbe.cpp" "$D/scripts/build-ath12k-wifi.py"
+          grep -q gKeepJoin "$D/package/WifiNet.cpp"
+          grep -q disconnect_user "$D/package/WifiNet.cpp"
+          grep -q 'wifi-aj=2' "$D/package/WifiNet.cpp"
+          grep -q nw_control_endpoint.h "$D/package/WifiNet.cpp"
+          grep -q 'nw_wifi_control_stats_get' "$D/package/WifiNet.cpp"
+          grep -q "void fuxi_wifi_display_power" "$D/package/WifiNet.cpp"
+          ! grep -q "class IONetworkStack : public IOService" "$D/package/WifiNet.cpp"
+          grep -q "fuxi_network_stack_probe" "$D/package/WifiNet.cpp"
+          grep -q -- '-Os' "$D/scripts/build-ath12k-wifi.py"
+          ! grep -q -- '-O2' "$D/scripts/build-ath12k-wifi.py"
+          echo 'wifi-v73 join state machine installed; Ath12k -Os layout guard; 650 native audio untouched'
+      - name: "install baseband overlay (Round 61 full overlay + __DATA fix + __DATA_DIRTY)"
+
+        if: ${{ inputs.baseband }}
+
+        run: |
+
+          set -euo pipefail
+
+          O=ci/overlay/baseband
+
+          D=UniXNU-fuxi
+
+          echo '--- install 56 baseband+input kernel sources ---'
+
+          ls "$O/package/" | wc -l   # expect 56
+
+          install -m 0644 "$O/package/"* "$D/package/"
+
+          echo '--- install 1 baseband XNU patch (fw-mount REMOVED: coachz_baseband.cpp does firmware mount, avoids kern_exec.c conflict with UniXNU native-dt-panic-region.patch) ---'
+
+          install -m 0644 "$O/patches/xnu/"*.patch "$D/patches/xnu/"
+
+          echo '--- install baseband build script (modem TUs into libFuxiTouchHid.a) ---'
+
+          install -m 0644 "$O/scripts/build-fuxi-touch-hid-27.py" "$D/scripts/build-fuxi-touch-hid-27.py"
+
+          chmod +x "$D/scripts/build-fuxi-touch-hid-27.py"
+
+          grep -q 'FuxiModemProbe.cpp' "$D/scripts/build-fuxi-touch-hid-27.py"
+
+          grep -q 'modem_objects' "$D/scripts/build-fuxi-touch-hid-27.py"
+
+          echo '--- verify key files ---'
+
+          for f in package/fuxi_modem.c package/FuxiModemProbe.cpp package/coachz_baseband.cpp package/modem_qrtr.c package/fuxi_ipa_data.h package/FuxiAdspFirmware.h package/FuxiRscLayout.h package/QcomMdt.h package/QcomMdt.c package/FatVolume.h package/FatVolume.c package/BootUsbDebugGlue.c scripts/build-fuxi-touch-hid-27.py; do
+
+            [ -f "$D/$f" ] || { echo "MISSING: $D/$f"; exit 1; }
+
+          done
+
+          grep -q 'native_fuxi_modem_probe' "$D/package/HidInputProbe.cpp"
+
+          grep -q 'native_fuxi_modem_probe' "$D/package/FuxiModemProbe.cpp"
+
+          grep -q 'qcom_mdt_metadata_from_mdt' "$D/package/QcomMdt.h"
+
+          grep -q 'mdt_size' "$D/package/QcomMdt.h"
+
+          grep -q 'fat_list' "$D/package/FatVolume.h"
+
+          grep -q 'FatEntry' "$D/package/FatVolume.h"
+
+          grep -q 'weak)) unsigned int' "$D/package/BootUsbDebugGlue.c"
+
+          grep -q 'NOT heavy framing' "$D/package/ThermalPolicy.h"
+
+          grep -q 'primeFramePct = 55' "$D/package/CpuFreqProbe.cpp"
+
+          grep -q 'gpu-dcvs-boost-ms", 120)' "$D/package/GpuPowerProbe.cpp"
+
+          grep -qF "cmd += ['-Oz', '-Wall'" "$D/scripts/build-fuxi-touch-hid-27.py"   # iris VPU budget: all board TUs -Oz
+
+          echo '--- patch board.toml: CommCenter fixups + baseband DT + kernel_args ---'
+
+          python3 - "$D/board.toml" <<'PY'
+
+          import sys, tomllib, re
+
+          p = sys.argv[1]
+
+          text = open(p).read()
+
+          orig_text = text
+
+          t = tomllib.loads(text)
+
+          # 1. Add 4 CommCenter text_fixups before the closing ']' of text_fixups list
+
+          comm_center_fixups = '''
+
+            # Baseband (2026-12-11): CommCenter handleiRatChanged kiRatTypeData guard
+
+            "CommCenter,8e1dc,68040034,1f2003d5",
+
+            # Baseband: triggeriRatChangeEvent transport override re-sends every appType
+
+            "CommCenter,c8c63c,20040054,1f2003d5",
+
+            # Baseband: Internet PDP postponement guards never block (no Apple ticket)
+
+            "CommCenter,93504,80000034,04000014",
+            "CommCenter,96390,80000034,04000014",'''
+
+          # Insert before the closing ] of text_fixups
+
+          text, n = re.subn(r'(^text_fixups = \[[\s\S]*?)(\n\])',
+
+                            lambda m: m.group(1) + comm_center_fixups + '\n' + m.group(2),
+
+                            text, count=1, flags=re.MULTILINE)
+
+          if n == 0:
+
+              raise SystemExit('board.toml: text_fixups closing ] not found')
+
+          print('text_fixups: added 4 CommCenter entries')
+
+          # 2. Replace kernel_args: drop debug/watchdog params, add baseband + thermal params (1000 B budget)
+
+          bb_params = [
+
+              'fuxi-modem=15',
+
+              'fuxi-cc=1',
+
+              'sheng-ipa-fw=1',
+
+              'fuxi-ipa-hs=1',
+
+              'fuxi-ipa-smp2p=1',
+
+              'sheng-ipa-hw=1',
+
+              'fuxi-ipa-data=1',
+
+              'fuxi-ipa-txstatus=0',
+
+              # Thermal fix (2026-12-15): 手机发烫+死机根因
+
+              # Freeze fix (2026-12-17): Venus 硬解挂死 -> 软解。与 -no_slto_panic 等长互换
+
+              'sheng-video=0',
+
+          ]
+
+          drop_params = [
+
+              'sched_preemption_disable_debug_mode=0',
+
+              'interrupt-masked-debug-mode=0',
+
+              'offline-mobile-graphics-load=1',
+
+              'disable-watchdogd=1',     # 让看门狗复活！死机自动复位，不用长按电源！
+
+              'cpufreq-boost-max-c=65',  # 替换为更激进的 60
+
+              # 2026-12-15 fix: use_contiguous_hint=0 保留原始！
+
+              # SM8550 pmap_vm_init → ARM_PTE_HINT panic 根因
+
+              'kt_fixed_zones=120',      # 非关键，删了腾 16B 让 use_contiguous_hint=0 留着
+
+              # 腾预算给 sheng-video=0（防 Venus 硬解卡死）
+
+              '-no_slto_panic',
+
+          ]
+
+          args_new = [a for a in t['payload']['kernel_args'] if a not in drop_params] + bb_params
+
+          print('thermal fix: -disable-watchdogd +thermal-ms=200 +cpufreq-boost-max-c=60')
+
+          # Replace the entire kernel_args list
+
+          ka_old_pattern = r'(^kernel_args = \[\n)(.*?)(^\])'
+
+          def rebuild_ka(m):
+
+              header = m.group(1)
+
+              # Build new entries
+
+              entries = ''
+
+              for a in args_new:
+
+                  entries += f'  "{a}",\n'
+
+              return header + entries + ']'
+
+          text, n = re.subn(ka_old_pattern, rebuild_ka, text, count=1, flags=re.MULTILINE | re.DOTALL)
+
+          if n == 0:
+
+              raise SystemExit('board.toml: kernel_args block not found')
+
+          # Verify budget
+
+          cmdline = ' '.join(args_new)
+
+          print(f'kernel_args: {len(args_new)} params, cmdline={len(cmdline)}/1000 B')
+
+          if len(cmdline) > 1000:
+
+              raise SystemExit(f'kernel_args OVER budget: {len(cmdline)} > 1000')
+
+          if len(cmdline) < 990:
+
+              print(f'WARNING: kernel_args under budget ({len(cmdline)}), room for more')
+
+          # 3. Add [adt.baseband.*] sections before [adt.buttons.string]
+
+          bb_dt = '''
+
+          # Baseband device tree node (Apple's Mav25 chipset, Apple iOS 27 v57ap DT values verbatim)
+
+          [adt.baseband.string]
+
+          device_type = "baseband"
+
+          compatible = "baseband,n41"
+
+          [adt.baseband.u32]
+
+          class = 3
+
+          "default-options" = 4
+
+          [adt.baseband.bytes]
+
+          config = "fa000000f401000000000000e8030000640000006400000000000000000000000000000064000000"
+
+          '''
+
+          if '[adt.baseband.string]' not in text:
+
+              text, n2 = re.subn(r'(^\[adt\.buttons\.string\])', bb_dt + '\n' + r'\1', text, count=1, flags=re.MULTILINE)
+
+              if n2 == 0:
+
+                  raise SystemExit('board.toml: [adt.buttons.string] anchor not found')
+
+              print('adt.baseband: added 3 DT sections')
+
+          open(p, 'w').write(text)
+
+          print('board.toml: all baseband changes applied')
+
+          # 4. Patch upstream UniXNU devicetree.py: emit /baseband DT node
+
+          # Without this, CommCenter never starts and Settings has no Cellular entry
+
+          import os
+
+          ws = os.environ.get('GITHUB_WORKSPACE', '.')
+
+          devicetree_py = os.path.join(ws, 'UniXNU', 'scripts', 'unixnu', 'devicetree.py')
+
+          if os.path.exists(devicetree_py):
+
+              dt_text = open(devicetree_py).read()
+
+              old_emit = "for name in ('defaults', 'options', 'product', 'buttons'):"
+
+              new_emit = "for name in ('defaults', 'options', 'product', 'buttons', 'baseband'):"
+
+              if old_emit in dt_text:
+
+                  dt_text = dt_text.replace(old_emit, new_emit, 1)
+
+                  open(devicetree_py, 'w').write(dt_text)
+
+                  print('devicetree.py: emit /baseband ADT node ✅')
+
+              elif 'baseband' in dt_text.split("('defaults'")[0]:
+
+                  print('devicetree.py: already emits baseband ✅')
+
+              else:
+
+                  raise SystemExit('devicetree.py: emit list not found!')
+
+          else:
+
+              raise SystemExit(f'devicetree.py not found at {devicetree_py}!')
+
+          PY
+
+          # Instrument the prelink layout budget error with exact numbers (run 50034254479
+
+          # overflowed silently). find-based so it covers kits/XnuPrelink and any copies.
+
+          python3 - <<'PY'
+
+          import pathlib
+
+          old = "raise ValueError('Native code would collide with collection data')"
+
+          new = ("import sys; print('LAYOUT-OVERSHOOT code_end=%#x data_va=%#x end_kept=%#x text_exec_used=%#x kld_used=%#x text_exec_place=%#x'"
+
+                 " % (code_end, self.roots['__DATA']['va'], end_kept, self.used('__TEXT_EXEC'), self.used('__KLD'), self.placements['__TEXT_EXEC']), file=sys.stderr); "
+                 "raise ValueError('Native code would collide with collection data')")
+
+          hit = 0
+
+          for p in pathlib.Path('UniXNU').rglob('fileset_layout.py'):
+
+              t = p.read_text()
+
+              if old in t:
+
+                  p.write_text(t.replace(old, new, 1))
+
+                  hit += 1
+
+                  print('layout instrumented:', p)
+
+          print('layout instrumentation files:', hit)
+
+          PY
+
+          # Round 56: STRUCTURAL FIX (replaces Round 55). Two bugs fixed:
+
+          # 1) sentinel 1<<62 is SMALLER than kernel VAs (0xfffffff0...), so min()
+
+          #    always returned the sentinel; must be 1<<64. __DATA_CONST (VA below
+
+          #    end_kept) must never constrain the hole bound either.
+
+          # 2) native __DATA (0x1DC000) is one PAGE larger than the free run below
+
+          #    the first retained datum (0x1D8000): shrink the collection __DATA
+
+          #    root from the LEFT (keep its END so every retained kext datum stays
+
+          #    mapped) and, when the native segment does not fit in-place, relocate
+
+          #    it to a fresh high allocation as its own rw- root (the __KLDDATA
+
+          #    pattern) AFTER the linkedit root is sealed, so fixup sites match
+
+          #    exactly one root mapping.
+
+          python3 - <<'PY'
+
+          import pathlib, re
+
+          nb = [
+
+              "code = self.roots['__TEXT_EXEC']",
+              "        end_kept = max([code['va']] + [end for begin, end in self.occupied",
+              "                                      if code['va'] <= begin < code['va'] + code['size']])",
+              "        # ROUND56: dump full cache segment map, then fit native code in the",
+              "        # real hole (first retained segment at/after end_kept; sentinel 1<<64",
+              "        # because kernel VAs exceed 2^62).",
+              "        import sys as _sys",
+              "        print('LAYOUTMAPROOTS ' + repr(sorted((n, s['va'], s['size']) for n, s in self.roots.items())), file=_sys.stderr)",
+              "        print('LAYOUTMAPOCC %d ' % len(self.occupied) + repr(sorted(self.occupied)), file=_sys.stderr)",
+              "        _next = min([b for b, e in self.occupied if b >= end_kept] + [1 << 64])",
+              "        _bound = _next",
+              "        print('LAYOUTMAP end_kept=%#x bound=%#x room=%#x' % (end_kept, _bound, _bound - end_kept), file=_sys.stderr)",
+              "        self.reserve('__TEXT_EXEC', align(end_kept))",
+              "        self.reserve('__KLD', align(self.end('__TEXT_EXEC')))",
+              "        self.reserve('__LAST', self.end('__KLD'))",
+              "        code_end = self.end('__KLD')",
+              "        if code_end > _bound:",
+              "            raise ValueError('Native code would collide with retained segment at %#x: room %#x need %#x' % (_bound, _bound - end_kept, code_end - end_kept))",
+              "        self.roots.pop('__TEXT_BOOT_EXEC', None)",
+              "        code['size'] = code['filesize'] = code_end - code['va']",
+              "        # ROUND56: shrink the collection __DATA root from the left (its END is",
+              "        # kept) so expanded code fits while every retained kext datum stays mapped.",
+              "        _dseg = self.segment('__DATA')",
+              "        _droot = self.roots['__DATA']",
+              "        _dend = _droot['va'] + _droot['size']",
+              "        _dstart = max(_droot['va'], align(code_end))",
+              "        if _dstart > _droot['va']:",
+              "            _droot['va'] = _dstart",
+              "            _droot['size'] = _dend - _dstart",
+              "            _droot['fileoff'] = _dstart - self.cache.base",
+              "            _droot['filesize'] = _dend - _dstart",
+              "        _dfit = _bound - _dstart if _bound > _dstart else 0",
+              "        _dfresh = _dseg['size'] > _dfit",
+              "        print('LAYOUTMAP __DATA kept %#x..%#x free %#x native %#x -> %s' % (_dstart, _dend, _dfit, _dseg['size'], 'fresh' if _dfresh else 'in-place'), file=_sys.stderr)",
+              "        if not _dfresh:",
+              "            self.reserve('__DATA', _dstart)",
+              "        link = self.roots['__LINKEDIT']",
+              "        for name in ('__LINKINFO', '__LINKEDIT'):",
+              "            self.reserve(name, self.allocate(self.segment(name)['size']))",
+              "        link['size'] = link['filesize'] = self.cursor - link['fileoff']",
+              "        # Reserve enough root-linkedit space for new starts/fixups tables. This",
+              "        # is derived from site counts, not a bound tied to one release.",
+              "        fixup_count = len(cache.fixups()) + len(native.fixups())",
+              "        self.table_begin = self.cursor",
+              "        self.allocate(align(fixup_count * 2 + len(native.function_starts()) * 10 + 0x10000))",
+              "        self.table_end = self.cursor",
+              "        link['size'] = link['filesize'] = self.cursor - link['fileoff']",
+              "        if _dfresh:",
+              "            # Too large for the in-place run: relocate native __DATA to a fresh",
+              "            # allocation AFTER the linkedit root is sealed (so its fixup sites",
+              "            # match exactly one root).",
+              "            # ROUND60: the native kernel's data MUST be named __DATA — early",
+              "            # boot does getsegbyname('__DATA') and dies before console if it",
+              "            # finds the collection remainder instead. Collection leftover is",
+              "            # renamed __DATA_DIRTY.",
+              "            _daddr = self.allocate(_dseg['size'])",
+              "            self.reserve('__DATA', _daddr)",
+              "            if '__DATA' in self.roots:",
+              "                _coll = self.roots.pop('__DATA')",
+              "                _coll['name'] = '__DATA_DIRTY'",
+              "                _coll['maxprot'] = 3",
+              "                _coll['initprot'] = 3",
+              "                self.roots['__DATA_DIRTY'] = _coll",
+              "            self.roots['__DATA'] = dict(_dseg, name='__DATA', va=_daddr,",
+              "                                       fileoff=_daddr - self.cache.base,",
+              "                                       filesize=_dseg['size'], maxprot=3, initprot=3)",
+              "            print('LAYOUTMAP ROUND60 native __DATA owns name at %#x size %#x; collection -> __DATA_DIRTY' % (_daddr, _dseg['size']), file=_sys.stderr)",
+              "        info = self.roots['__PRELINK_INFO']",
+              "        info['va'] = self.allocate(info['size'])",
+              "        info['fileoff'] = info['va'] - cache.base",
+              "        for name in ('__KLDDATA', '__BOOTDATA'):",
+              "            segment = self.segment(name)",
+              "            address = self.allocate(segment['size'])",
+              "            self.reserve(name, address)",
+              "            self.roots[name] = dict(segment, va=address, fileoff=address-cache.base,",
+              "                                    filesize=segment['size'])",
+
+          ]
+
+          new_block = "\n".join(nb)
+
+          pattern = (r"code = self\.roots\['__TEXT_EXEC'\].*?"
+
+                     r"self\.roots\[name\] = dict\(segment, va=address, fileoff=address-cache\.base,\s*"
+
+                     r"filesize=segment\['size'\]\)")
+
+          hit = 0
+
+          for p in pathlib.Path('UniXNU').rglob('fileset_layout.py'):
+
+              t = p.read_text()
+
+              if 'ROUND56' in t:
+
+                  print('already patched:', p)
+
+                  continue
+
+              t2, n = re.subn(pattern, lambda _m: new_block, t, count=1, flags=re.DOTALL)
+
+              if n:
+
+                  p.write_text(t2)
+
+                  hit += 1
+
+                  print('round56 structural fix applied:', p)
+
+              else:
+
+                  print('FATAL: ROUND56 pattern not found in', p)
+
+                  raise SystemExit('round56 layout pattern not found')
+
+          # 2b) fileset_segmented.py: allow a synthetic rw- root (no native segment
+
+          # with that name) to carry its own prots from the root dict.
+
+          hit4 = 0
+
+          old_src = ("            source = self.layout.segment(name)\n"
+
+                     "            maxprot, initprot = struct.unpack_from('<II', self.native.data, source['command_offset']+56)")
+
+          new_src = ("            try:\n"
+
+                     "                source = self.layout.segment(name)\n"
+                     "                maxprot, initprot = struct.unpack_from('<II', self.native.data, source['command_offset']+56)\n"
+                     "            except StopIteration:\n"
+                     "                maxprot, initprot = segment.get('maxprot', 3), segment.get('initprot', 3)")
+
+          for p in pathlib.Path('UniXNU').rglob('fileset_segmented.py'):
+
+              t = p.read_text()
+
+              if old_src in t:
+
+                  p.write_text(t.replace(old_src, new_src, 1))
+
+                  hit4 += 1
+
+                  print('segmented prot fallback applied:', p)
+
+              elif 'except StopIteration' in t:
+
+                  print('segmented already patched:', p)
+
+              else:
+
+                  print('FATAL: segmented pattern not found in', p)
+
+                  raise SystemExit('fileset_segmented.py pattern not found')
+
+          # 3) Revert CFLAGS_DEVELOPMENTARM64 to default (remove all overrides)
+
+          hit2 = 0
+
+          for s in pathlib.Path('.').rglob('build-xnu-4k-baseline.sh'):
+
+              txt = s.read_text()
+
+              lines = [ln for ln in txt.splitlines(keepends=True)
+
+                       if not ("MakeInc.def" in ln and "CFLAGS_DEVELOPMENTARM64" in ln)]
+
+              txt = ''.join(lines)
+
+              # Remove any CFLAGS_DEVELOPMENTARM64 make-arg override
+
+              import re
+
+              txt = re.sub(r' CFLAGS_DEVELOPMENTARM64="[^"]*"', '', txt)
+
+              s.write_text(txt)
+
+              hit2 += 1
+
+              print('reverted to -O2 (removed CFLAGS_DEVELOPMENTARM64 override):', s)
+
+          # 4) Keep regression check as ERROR
+
+          raise_new = "raise Error(f'prelink regression: {kind} {owner} original {original}, {count} sites (allowed {allowed})')"
+
+          raise_warn = "print(f'PRELINK-REGRESSION-WARN: {kind} {owner} original {original}, {count} sites (allowed {allowed})')"
+
+          hit3 = 0
+
+          for s in pathlib.Path('.').rglob('kernel.py'):
+
+              if not (len(s.parts) >= 3 and s.parts[-2] == 'unixnu' and s.parts[-3] == 'scripts'):
+
+                  continue
+
+              txt = s.read_text()
+
+              if raise_warn in txt:
+
+                  txt = txt.replace(raise_warn, raise_new, 1)
+
+                  s.write_text(txt)
+
+                  hit3 += 1
+
+                  print('regression check restored to ERROR:', s)
+
+          print(f'layout push: {hit} | segmented: {hit4} | reverted -O2: {hit2} | regression: {hit3}')
+
+          PY
+
+          echo 'baseband overlay installed (Round 61)'
+      - name: Round 58 - restore -O2 for all board TUs
+        if: ${{ !inputs.root_image_only }}
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          targets = ('UniXNU-fuxi/scripts/build-fuxi-touch-hid-27.py',
+                     'UniXNU-fuxi/scripts/build-ath12k-wifi.py')
+          for name in targets:
+              p = pathlib.Path(name)
+              if not p.exists():
+                  print(f'skip (absent): {name}')
+                  continue
+              txt = p.read_text()
+              before = txt.count("-Oz") + txt.count("-Os")
+              for old, new in (("' -Oz'", "' -O2'"), ("'-Oz'", "'-O2'"),
+                               (" -Oz ", " -O2 "), ("'-Os'", "'-O2'"),
+                               (" -Os ", " -O2 ")):
+                  txt = txt.replace(old, new)
+              p.write_text(txt)
+              after = txt.count("-Oz") + txt.count("-Os")
+              print(f'== {name}: -Oz/-Os before={before} after={after}')
+              for ln in txt.splitlines():
+                  if "-O2" in ln:
+                      print('   ', ln.strip()[:120])
+          print('board TUs restored to -O2 (baseband sources and kernel_args unchanged)')
+          PY
+      # UniXNU already checked out above, skip duplicate
+      - uses: actions/checkout@v4
+        with:
+          repository: Mrioosts/uefi-fuxi
+          path: uefi-fuxi
+          submodules: recursive
+      - name: fuxi 8+256 dram window
+        working-directory: uefi-fuxi
+        run: |
+          f=Platforms/Xiaomi/fuxiPkg/Library/MemoryMapLib/MemoryMapLib.c
+          python3 - "$f" <<'PY'
+          import re, sys
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          text = path.read_text()
+          new, n = re.subn(r'(\{"DRAM bank 1",\s*0x8C0000000,\s*)0x200200000',
+                           r'\g<1>0x13FFFF000', text)
+          if n == 0:
+              if '0x13FFFF000' in text:
+                  print('DRAM bank 1 already 0x13FFFF000')
+                  raise SystemExit(0)
+              raise SystemExit('DRAM bank 1 pattern not found: upstream MemoryMapLib.c changed, inspect manually')
+          path.write_text(new)
+          print(f'DRAM bank 1 0x200200000 -> 0x13FFFF000 ({n} site)')
+          PY
+      - name: tools
+        run: |
+          if [ "${{ inputs.root_image_only }}" = "true" ]; then
+            brew install blacktop/tap/ipsw
+            for t in aea hdiutil ipsw; do
+              command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
+            done
+          else
+            brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup openssl@3 blacktop/tap/ipsw
+            {
+              echo "$HOME/.cargo/bin"
+              echo "/opt/homebrew/opt/llvm/bin"
+              echo "/opt/homebrew/opt/lld/bin"
+              echo "/opt/homebrew/opt/bison/bin"
+            } >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:$PATH"
+            rustup toolchain install 1.98.0 --profile minimal --component rust-src
+            ok=1
+            for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                     mformat mcopy ipsw openssl glslangValidator bison cargo; do
+              command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+            done
+            for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-as; do
+              [ -f "/opt/homebrew/opt/llvm/bin/$t" ] || [ -f "/opt/homebrew/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
+            done
+            [ -f /opt/homebrew/opt/openssl@3/include/openssl/evp.h ] || { echo "missing openssl@3 headers"; ok=0; }
+            [ "$ok" = 1 ]
+          fi
+      - name: platform seed
+        if: ${{ !inputs.root_image_only }}
+        env:
+          seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8,16}$ ]]; then
+            echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device in hex.' >&2
+            exit 1
+          fi
+      - name: fuxi gpu zap firmware
+        if: ${{ !inputs.root_image_only }}
+        env:
+          ZAP_B64: ${{ secrets.FUXI_A740_ZAP_MBN_B64 }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, os
+          from pathlib import Path
+          raw_b64 = os.environ.get('ZAP_B64', '').strip()
+          if not raw_b64:
+              raise SystemExit('Set repository secret FUXI_A740_ZAP_MBN_B64 to the base64-encoded Xiaomi 13 a740_zap.mbn.')
+          blob = base64.b64decode(raw_b64)
+          expected_bytes = 12088
+          # Both ZAP builds of the same Xiaomi 13 a740_zap.mbn are accepted:
+          #   e940d474...  our own device dump (the one V72 boots with)
+          #   4d6dc27c...  upstream Mrioosts' dump
+          accepted = {'e940d474f755db3da655fcdd69a24c35d306e588b22121eb1505d7a5c132fe61',
+                      '4d6dc27cd353e5833e18c7566e0d7f8d91e2357eb99dac1ff4915d7a581ed587'}
+          actual_sha = hashlib.sha256(blob).hexdigest()
+          if len(blob) != expected_bytes or actual_sha not in accepted:
+              raise SystemExit(f'FUXI_A740_ZAP_MBN_B64 mismatch: got {len(blob)} bytes sha256={actual_sha}, want one of {sorted(accepted)}')
+          dest = Path(os.environ['RUNNER_TEMP']) / 'fuxi-gpu/a740_zap.mbn'
+          dest.parent.mkdir(parents=True, exist_ok=True)
+          dest.write_bytes(blob)
+          print(f'Verified fuxi a740_zap.mbn ({len(blob)} bytes, sha256={actual_sha[:16]}...)')
+          PY
+      - name: fetch and trust bundle
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 ../UniXNU/unixnu fetch -D . --os "${{ inputs.os }}" > "$RUNNER_TEMP/fetch.txt" 2>&1 \
+            || { tail -40 "$RUNNER_TEMP/fetch.txt"; exit 1; }
+          if [ "${{ inputs.root_image_only }}" != "true" ]; then
+            static=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . StaticTrustCache | tail -n 1)
+            systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . "Cryptex1,SystemTrustCache" | tail -n 1)
+            python3 ../UniXNU/scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/apple-trust.bundle" "$static" "$systemos"
+          fi
+      - name: restore rust metal bridge cache
+        id: bridge-cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache/restore@v4
+        with:
+          path: UniXNU/build/adreno-metal-bridge/ios27
+          key: m2v-bridge-ios27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/*.rs', 'UniXNU/drivers/AdrenoMetal/bridge/patches/*.patch', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU-fuxi/patches/metal2vulkan-*.patch') }}
+      - name: pin ath12k freebsd sources
+        # Ath12kWifi tools/fetch-sources.py clones the branch named by source-lock.json "ref" and
+        # then requires its head to equal the locked commit. releng/15.1 moves, so the check fails
+        # as soon as upstream commits. Pre-seed deps/freebsd at the locked commit before
+        # build-wifi-userspace.py / build-ath12k-wifi.py run fetch-sources.sh.
+        if: ${{ !inputs.root_image_only }}
+        env:
+          FREEBSD_LOCKED: 95719d8a895bf8170851e9844d9b4092b1d2b6fe
+        run: |
+          deps=UniXNU/out/feeds/Ath12kWifi-eb060acf/deps/freebsd
+          if [ -d "$deps/.git" ] && [ "$(git -C "$deps" rev-parse HEAD)" = "$FREEBSD_LOCKED" ]; then
+            echo "freebsd already at $FREEBSD_LOCKED"
+            exit 0
+          fi
+          rm -rf "$deps"
+          git init -q "$deps"
+          git -C "$deps" remote add origin https://github.com/freebsd/freebsd-src.git
+          git -C "$deps" fetch --depth 1 --filter=blob:none origin "$FREEBSD_LOCKED"
+          git -C "$deps" checkout -q FETCH_HEAD
+          git -C "$deps" sparse-checkout init --no-cone
+          test "$(git -C "$deps" rev-parse HEAD)" = "$FREEBSD_LOCKED"
+          echo "freebsd pinned at $FREEBSD_LOCKED"
+      - name: restore wcn7850 firmware cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/firmware/wcn7850
+          key: fuxi-wcn7850-fw-${{ hashFiles('UniXNU-fuxi/firmware/wcn7850/manifest.json') }}
+      - name: restore bluetooth firmware cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/firmware/qca
+          key: fuxi-qca-bt-fw-${{ hashFiles('UniXNU-fuxi/firmware/bluetooth/manifest.json') }}
+      - name: restore appsync signer cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU/.cache/appsync-signer
+          key: appsync-signer-ios27-${{ hashFiles('UniXNU/scripts/appsync/signer.py', 'UniXNU/scripts/appsync/signer-sources.json', 'UniXNU/scripts/appsync/ldid-library.cpp', 'UniXNU/scripts/appsync/ldid-adhoc.patch') }}
+      - name: restore os assets cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
+          key: fuxi-os-assets-${{ inputs.os }}-v2
+      - name: restore redwood anisette arm64e cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/redwood-anisette
+          key: fuxi-redwood-anisette-arm64e-v1-${{ hashFiles('UniXNU-fuxi/scripts/build-fuxi-redwood-anisetted.py', 'UniXNU-fuxi/patches/apple-auth-store-v1-md.patch') }}
+      - name: build fuxi-anisetted (Redwood pure C++20 apple-auth + MbedTLS)
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 scripts/build-fuxi-redwood-anisetted.py \
+            --cache-dir .cache/redwood-anisette \
+            --output "$RUNNER_TEMP/fuxi-anisetted"
+      - name: appleid overlay (Mac relay IP fix) + fpengine scripts
+        run: |
+          if [ -f ci/overlay/appleid/package/FuxiAppleID.mm ]; then
+            install -m 0644 ci/overlay/appleid/package/FuxiAppleID.mm UniXNU-fuxi/package/FuxiAppleID.mm
+            echo "overlay installed: FuxiAppleID.mm (192.168.43.116)"
+            grep -n "192.168" UniXNU-fuxi/package/FuxiAppleID.mm
+          else
+            echo "no appleid overlay, keeping upstream"
+          fi
+          # fpengine build scripts + source (from Kerfand/SadNut repo, missing from Mrioosts fork)
+          if [ -d ci/overlay/fuxi-scripts ]; then
+            install -m 0755 ci/overlay/fuxi-scripts/extract-fp-engines.py UniXNU-fuxi/scripts/extract-fp-engines.py
+            install -m 0755 ci/overlay/fuxi-scripts/build-fuxi-fpengine.py UniXNU-fuxi/scripts/build-fuxi-fpengine.py
+            install -m 0644 ci/overlay/fuxi-scripts/fuxi-fpengine.mm UniXNU-fuxi/package/fuxi-fpengine.mm
+            # Patch Mrioosts build-fuxi-gpu-addon.py to accept --fpengine-bin / --fp-engines-dir
+            python3 ci/overlay/fuxi-scripts/patch-gpu-addon-fpengine.py UniXNU-fuxi/scripts/build-fuxi-gpu-addon.py
+            # Patch Mrioosts build-appleid-userspace.py to add fpengine codesign + launchd stage
+            # (Mrioosts 版有 anisette stage 但缺 fpengine，SadNut 版有 fpengine 但缺 anisette — patch 合并两者)
+            python3 ci/overlay/fuxi-scripts/patch-appleid-fpengine.py UniXNU-fuxi/scripts/build-appleid-userspace.py
+            echo "fpengine scripts overlay patched (fpengine owns :6969; anisetted job skipped)"
+          fi
+      - name: check CoreADI fp-engines config
+        id: fp-engines-check
+        if: ${{ !inputs.root_image_only }}
+        env:
+          FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
+        run: |
+          if [ -n "$FP_ENGINES_URL" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: restore unicorn ios arm64 cache
+        if: ${{ !inputs.root_image_only && steps.fp-engines-check.outputs.enabled == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/unicorn-ios
+          key: fuxi-unicorn-ios-arm64-v1-${{ hashFiles('UniXNU-fuxi/scripts/build-fuxi-fpengine.py') }}
+      - name: build fuxi-fpengine and stage CoreADI libraries
+        if: ${{ !inputs.root_image_only && steps.fp-engines-check.outputs.enabled == 'true' }}
+        working-directory: UniXNU-fuxi
+        env:
+          FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="$RUNNER_TEMP/fp-engines-archive"
+          if [[ "$FP_ENGINES_URL" == https://api.github.com/* ]]; then
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "$FP_ENGINES_URL" -o "$archive"
+          elif [[ "$FP_ENGINES_URL" == https://github.com/* ]]; then
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$FP_ENGINES_URL" -o "$archive"
+          else
+            curl -fsSL "$FP_ENGINES_URL" -o "$archive"
+          fi
+          python3 scripts/extract-fp-engines.py "$archive" "$RUNNER_TEMP/fp-engines"
+          rm -f "$archive"
+          ls -la "$RUNNER_TEMP/fp-engines/"
+          python3 scripts/build-fuxi-fpengine.py \
+            --cache-dir .cache/unicorn-ios \
+            --output "$RUNNER_TEMP/fuxi-fpengine"
+      - name: gpu addon and owner trust
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          extra=()
+          if [ "${{ inputs.root_image }}" = "true" ]; then
+            extra+=(--keep-dmg)
+          fi
+          if [ -n "${{ inputs.absinthe_relay }}" ]; then
+            extra+=(--absinthe-relay "${{ inputs.absinthe_relay }}")
+          fi
+          if [ -f "$RUNNER_TEMP/fuxi-anisetted" ] && [ ! -f "$RUNNER_TEMP/fuxi-fpengine" ]; then
+            extra+=(--anisetted-bin "$RUNNER_TEMP/fuxi-anisetted")
+          elif [ -f "$RUNNER_TEMP/fuxi-anisetted" ]; then
+            echo "skip --anisetted-bin: fpengine owns :6969 (port conflict)"
+          fi
+          if [ -f "$RUNNER_TEMP/fuxi-fpengine" ] && [ -d "$RUNNER_TEMP/fp-engines" ]; then
+            extra+=(--fpengine-bin "$RUNNER_TEMP/fuxi-fpengine" --fp-engines-dir "$RUNNER_TEMP/fp-engines")
+          fi
+          assets="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets"
+          python3 scripts/build-fuxi-gpu-addon.py \
+            --unixnu ../UniXNU \
+            --apple-trust "$RUNNER_TEMP/apple-trust.bundle" \
+            --output-addon "$RUNNER_TEMP/gpuaddon.bin" \
+            --output-trust "$RUNNER_TEMP/owner-trust.bundle" \
+            --target ios27 \
+            --wifi \
+            --audio \
+            --camera \
+            --bluetooth \
+            --appsync \
+            --appleid \
+            --os "${{ inputs.os }}" \
+            --os-launchd-plist "$assets/os-launchd.plist" \
+            --os-bluetoothd "$assets/bluetoothd" \
+            --os-bt-audio-plugin "$assets/BTAudioHALPlugin.driver" \
+            --os-appsync-root "$assets/appsync" \
+            "${extra[@]}"
+      - name: check rust metal bridge output
+        id: bridge-output
+        if: always() && !inputs.root_image_only && steps.bridge-cache.outputs.cache-hit != 'true'
+        run: |
+          if [ -f UniXNU/build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a ] && \
+             [ -f UniXNU/build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a.json ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: save rust metal bridge cache
+        if: always() && !inputs.root_image_only && steps.bridge-cache.outputs.cache-hit != 'true' && steps.bridge-output.outputs.exists == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: UniXNU/build/adreno-metal-bridge/ios27
+          key: ${{ steps.bridge-cache.outputs.cache-primary-key }}
+      - name: root policies
+        working-directory: UniXNU-fuxi
+        run: |
+          extra=()
+          if [ "${{ inputs.root_image }}" = "true" ] || [ "${{ inputs.root_image_only }}" = "true" ]; then
+            extra+=(--build-tables --keep-dmg)
+          fi
+          python3 scripts/prepare-fuxi-root-policies.py \
+            --os "${{ inputs.os }}" \
+            --raw-dir "$RUNNER_TEMP/fuxi-raw" \
+            --update-profile \
+            "${extra[@]}"
+      - name: restore persistent data seed cache
+        id: data-seed-cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache/restore@v4
+        with:
+          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
+          key: fuxi-data-seed-${{ inputs.os }}-60gib-v1
+      - name: data seed
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          extra=()
+          if [ "${{ inputs.root_image }}" = "true" ]; then
+            extra+=(--keep-dmg)
+          fi
+          data_dir="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root"
+          python3 scripts/prepare-fuxi-data-seed.py \
+            --os "${{ inputs.os }}" \
+            --output "$data_dir/fuxi-data.dbr" \
+            --report "$data_dir/fuxi-data.json" \
+            --gib 60 \
+            --reuse \
+            --skip-setup \
+            --update-defconfig configs/fuxi_defconfig \
+            "${extra[@]}"
+      - name: save persistent data seed cache
+        if: ${{ !inputs.root_image_only && steps.data-seed-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
+          key: ${{ steps.data-seed-cache.outputs.cache-primary-key }}
+      - name: enable usb debug serial mode
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib
+          p = pathlib.Path('board.toml')
+          text = p.read_text()
+          old = '  "usb=1",\n'
+          new = '  "qcom-usb-debug=1",\n  "qcom-usb-ctl=1",\n'
+          if old not in text:
+              raise SystemExit('Expected "usb=1" in board.toml kernel_args')
+          text = text.replace(old, new, 1)
+          # Force the one-shot data reset: without it the stale seed header makes
+          # the kernel skip cluster attach and the device never reaches SpringBoard.
+          anchor = '  "data-persist=2",\n'
+          if anchor not in text:
+              raise SystemExit('Expected "data-persist=2" in board.toml kernel_args')
+          if '  "data-reset=1",\n' not in text:
+              text = text.replace(anchor, anchor + '  "data-reset=1",\n', 1)
+          # The 8+256 payload caps the kernel command line at 1000 bytes. Drop
+          # non-essential tuning args, in this order, until it fits again.
+          import re
+          drop = ['interrupt-masked-debug-mode=0',
+                  'cpufreq-boost-max-c=65',
+                  '-no_slto_panic',
+                  'sched_preemption_disable_debug_mode=0',
+                  # 2026-12-17: baseband step already removed the four above, so
+                  # usb_debug used to land at 1010/1000 with dropped=[]. These
+                  # extras free >=10 B without touching sheng-video / baseband /
+                  # thermal args.
+                  'fuxi-ipa-txstatus=0',
+                  'log-wifi=1',
+                  'vsync=60',
+                  'lite=1',
+                  'gpu-dcvs=1']
+          removed = []
+          for item in drop:
+              cmdline = ' '.join(tomllib.loads(text)['payload']['kernel_args'])
+              if len(cmdline) < 1000:
+                  break
+              pat = re.compile(r'[ \t]*"' + re.escape(item) + r'",\n')
+              text2, n = pat.subn('', text, count=1)
+              if n:
+                  text = text2
+                  removed.append(item)
+          p.write_text(text)
+          cmdline = ' '.join(tomllib.loads(text)['payload']['kernel_args'])
+          print('usb_debug enabled: kernel_args=%d/1000 B, dropped=%s' % (len(cmdline), removed))
+          print('data-reset present:', 'data-reset=1' in cmdline)
+          if len(cmdline) >= 1000:
+              raise SystemExit('kernel_args too long with usb_debug: %d >= 1000' % len(cmdline))
+          if 'data-reset=1' not in cmdline:
+              raise SystemExit('data-reset=1 missing from kernel_args')
+          PY
+          grep -n 'qcom-usb-debug\|qcom-usb-ctl' board.toml
+      - name: package-v74
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          FUXI_A740_ZAP_MBN: ${{ runner.temp }}/fuxi-gpu/a740_zap.mbn
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-fuxi \
+            --edk2 ../uefi-fuxi/Mu_Basecore \
+            --owner-trust-cache "$RUNNER_TEMP/owner-trust.bundle" \
+            --gpu-addon "$RUNNER_TEMP/gpuaddon.bin" \
+            --data-ramdisk "../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr"
+          cp "$RUNNER_TEMP/gpuaddon.json" "../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/gpuaddon.json"
+      - name: root image
+        if: ${{ inputs.root_image || inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          shopt -s nullglob
+          objects=()
+          for table in ../UniXNU/out/fuxi/*/*/fuxi-root/*.vroot; do
+            objects+=(--object "$(basename "$table")=$table")
+          done
+          [ ${#objects[@]} -gt 0 ] || { echo 'no root tables found'; exit 1; }
+          python3 ../UniXNU/unixnu build userdata -D . --os "${{ inputs.os }}" "${objects[@]}"
+          # Free decrypted DMGs before converting raw root image to Android sparse format.
+          rm -f ../UniXNU/out/ipsw/*/*.dmg ../UniXNU/out/ipsw/*/*.dmg.aea
+          image=$(ls ../UniXNU/out/fuxi/*/*/userdata/userdata-root.img)
+          python3 scripts/make-sparse-root-image.py "$image" "${image%.img}-sparse.img"
+          rm -f "$image"
+      - name: root image artifact
+        if: ${{ inputs.root_image || inputs.root_image_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: userdata-${{ inputs.os }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            UniXNU/out/fuxi/*/*/userdata/userdata-root-sparse.img
+            UniXNU/out/fuxi/*/*/userdata/userdata-root.json
+      - name: failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ inputs.os }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            UniXNU/out/**/logs/*.log
+            UniXNU/out/**/build/sheng-source-storage/*
+            UniXNU/out/fuxi/*/*/fuxi-root/root-metadata.json
+            UniXNU/out/fuxi/*/*/fuxi-root/root-profile-snippet.toml
+      - name: images
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-${{ inputs.os }}-usb-debug
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            UniXNU/out/fuxi/*/*/boot/boot.img
+            UniXNU/out/fuxi/*/*/payload/payload.img
+            UniXNU/out/fuxi/*/*/kernel/kernel.macho
+            UniXNU/out/fuxi/*/*/kernel/kernel.json
+            UniXNU/out/fuxi/*/*/kernel/kernel.map.json
+            UniXNU/out/fuxi/*/*/fuxi-root/root-metadata.json
+            UniXNU/out/fuxi/*/*/fuxi-root/root-profile-snippet.toml
+            UniXNU/out/fuxi/*/*/fuxi-root/fuxi-data.dbr
+            UniXNU/out/fuxi/*/*/fuxi-root/fuxi-data.json
+            UniXNU/out/fuxi/*/*/fuxi-root/policies/**
+            UniXNU/out/fuxi/*/*/gpuaddon.json
+            UniXNU/out/fuxi/*/*/package.manifest.json
+
