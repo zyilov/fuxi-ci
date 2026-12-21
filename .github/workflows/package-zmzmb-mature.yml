@@ -56,13 +56,13 @@ jobs:
           s = p.read_text()
           assert '"qcom-usb-debug=1",' in s, 'qcom-usb-debug arg not found'
           ka = s.split('kernel_args = [', 1)[1].split(']', 1)[0]
-          assert '"data-reset=1"' not in ka and '"use_contiguous_hint=0"' not in ka and '"fuxi-hwdt-boot=60"' not in ka, 'diag arg already present in kernel_args'
-          s = s.replace('  "qcom-usb-debug=1",\n', '  "qcom-usb-debug=1",\n  "data-reset=1",\n  "use_contiguous_hint=0",\n  "fuxi-hwdt-boot=60",\n', 1)
+          assert '"data-reset=1"' not in ka and '"use_contiguous_hint=0"' not in ka, 'diag arg already present in kernel_args'
+          s = s.replace('  "qcom-usb-debug=1",\n', '  "qcom-usb-debug=1",\n  "data-reset=1",\n  "use_contiguous_hint=0",\n', 1)
           for drop in ['  "sched_preemption_disable_debug_mode=0",\n', '  "interrupt-masked-debug-mode=0",\n']:
               assert drop in s, 'cmdline trim anchor not found: ' + drop
               s = s.replace(drop, '', 1)
           p.write_text(s)
-          print('usb mode: qcom-usb-debug=1 serial; data-reset=1; use_contiguous_hint=0; fuxi-hwdt-boot=60; trimmed debug-mode=0 args')
+          print('usb mode: qcom-usb-debug=1 serial; data-reset=1; use_contiguous_hint=0; trimmed debug-mode=0 args')
           PY
           grep -n 'qcom-usb\|"usb=1"\|use_contiguous_hint\|debug_mode' board.toml || true
           grep -n 'owned_memory_size\|first_lba\|last_lba\|root-partition' board.toml
@@ -87,7 +87,7 @@ jobs:
           print('protectionBits -> slot 263 / diversity 0x3ede (protectionBits_009974)')
           PY
           grep -n "protectionBits" scripts/build-fuxi-legacy-display-27.py | head || true
-      - name: r72 nonfatal watchdog launch policy + on-disk fallback
+      - name: r73 watchdog patch only (nonfatal panic; upstream BootWatchdogPolicy untouched)
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY'
@@ -229,11 +229,9 @@ jobs:
           assert b"sheng watchdog launch policy failed: %d (continuing)" in pb
           assert b"policy_on_disk_matches" in cb and b"com.apple.backupd" in cb
           Path('patches/xnu/fuxi-watchdog-policy.patch').write_bytes(pb)
-          Path('package/BootWatchdogPolicy.c').write_bytes(cb)
-          print('r72 watchdog overrides written', len(pb), len(cb))
+          print('r73 watchdog override written (patch only)', len(pb))
           PY
           grep -n 'watchdog launch policy failed' patches/xnu/fuxi-watchdog-policy.patch
-          grep -n 'policy_on_disk_matches\|step = "open"' package/BootWatchdogPolicy.c | head
       - uses: actions/checkout@v4
         with:
           repository: Mrioosts/UniXNU
