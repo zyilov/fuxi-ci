@@ -1,4 +1,4 @@
-name: package-r82-mrio-full-8g-fix
+name: package-r83-mrio-full-8g-fixed-window
 
 # Standard UniXNU packaging workflow (docs/porting/packaging.md).
 # The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is
@@ -91,16 +91,21 @@ jobs:
           import pathlib, re, tomllib
           p = pathlib.Path('board.toml')
           text = p.read_text()
+          # Mrioosts fuxi's arm64e XNU series has no window-memory-excluded-ranges /
+          # window-outside-memory-adoption patches. Do NOT emit darwinboot-memory-excluded
+          # or darwinboot-memory-outside here: with an excluded table DarwinBoot's
+          # window-auto rounds the 5 GiB-4 KiB high bank up to 5 GiB (4 KiB past DRAM)
+          # and XNU ignores the excluded range, so it maps/allocates nonexistent RAM.
+          # Use the plain fixed window (0x13FE00000 = 5 GiB-2 MiB) that fits inside
+          # the 5 GiB high bank with a 2 MiB margin.
           if 'owned_memory_size = 0x13FE00000' not in text:
               new, n = re.subn(r'(?m)^owned_memory_size\s*=\s*0x200000000[ \t]*$',
                                'owned_memory_size = 0x13FE00000', text)
               if n != 1:
                   raise SystemExit(f'owned_memory_size = 0x200000000 not found in board.toml (n={n})')
-              anchor = 'owned_memory_size = 0x13FE00000\n'
-              extra = anchor + ('owned_memory_excluded_ranges = 32\n'
-                                'owned_memory_outside_ranges = 16\n'
-                                'owned_memory_outside_reserved = ["0x880000000:0x4000"]\n')
-              text = new.replace(anchor, extra, 1)
+              text = new
+          for key in ('owned_memory_excluded_ranges', 'owned_memory_outside_ranges', 'owned_memory_outside_reserved'):
+              text = re.sub(r'(?m)^' + key + r'\s*=.*\n', '', text)
           # 8+256 机型 unixnu 专用 80 GiB 分区（sda33, 40879099..61850618）
           text = re.sub(r'(?m)^first_lba\s*=\s*\d+\s*$', 'first_lba = 40879099', text, count=1)
           text = re.sub(r'(?m)^last_lba\s*=\s*\d+\s*$', 'last_lba = 61850618', text, count=1)
@@ -111,8 +116,9 @@ jobs:
           print('board.toml owned_memory_size ->', hex(adt['owned_memory_size']))
           print('board.toml userdata ->', ud['first_lba'], ud['last_lba'])
           assert adt['owned_memory_size'] == 0x13FE00000
-          assert adt['owned_memory_excluded_ranges'] == 32
-          assert adt['owned_memory_outside_ranges'] == 16
+          assert 'owned_memory_excluded_ranges' not in adt
+          assert 'owned_memory_outside_ranges' not in adt
+          assert 'owned_memory_outside_reserved' not in adt
           assert ud['first_lba'] == 40879099 and ud['last_lba'] == 61850618
           PY
           grep -n 'owned_memory\|first_lba\|last_lba' board.toml
