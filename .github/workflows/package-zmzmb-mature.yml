@@ -1,8 +1,10 @@
-name: package
+name: package-r79-mrio-mature
+
 # Standard UniXNU packaging workflow (docs/porting/packaging.md).
 # The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is
 # baked into the images, so the run's artifacts belong to one device alone: download
 # them, then delete the run. Run it in a fork of this repository.
+
 on:
   workflow_dispatch:
     inputs:
@@ -19,15 +21,26 @@ on:
         description: "Fast path: skip XNU/UEFI build and only build userdata-root-sparse.img against pinned policies"
         type: boolean
         default: false
-      apple_usb:
-        description: "Use Apple USB (usb=1) instead of QCOM serial debug"
+      usb_debug:
+        description: "Use USB CDC-ACM serial debug log (qcom-usb-debug=1) instead of native Apple USB Device mode (usb=1)"
         type: boolean
-        default: true
+        default: false
+      absinthe_relay:
+        description: "Optional legacy LAN Absinthe relay host[:port] fallback (on-device NAC via fuxi-sapd + AOSKit_x86_64 is enabled by default)"
+        type: string
+        default: ""
+      fp_engines_url:
+        description: "Optional URL to Apple Music arm64-v8a archive containing libCoreFP.so & libstoreapi.so (overrides FUXI_FP_ENGINES_URL secret)"
+        type: string
+        default: ""
+
 permissions:
   contents: read
+
 concurrency:
   group: package-${{ github.ref }}
   cancel-in-progress: true
+
 jobs:
   package:
     runs-on: macos-26
@@ -35,261 +48,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: ZMZMB/UniXNU-fuxi
-          ref: main
+          repository: Mrioosts/UniXNU-fuxi
+          ref: c000fde7e0669749c043a86d546123e6b0ab89d4
           path: UniXNU-fuxi
           submodules: recursive
-      - name: overlay fuxi 8+256 tree
-        working-directory: UniXNU-fuxi
-        run: |
-          # This fork already carries the full 8+256 tree (board.toml/dts/drivers/patches).
-          # The old external overlay tgz URL is dead (403), so verify the in-tree layout
-          # instead of downloading. board.toml is committed with the 8 GB window and the
-          # dedicated 80 GiB unixnu partition bounds.
-      - name: r76 apple usb=1 + use_contiguous_hint=0 (no data-reset, no qcom serial)
-        if: ${{ inputs.apple_usb }}
-        working-directory: UniXNU-fuxi
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('board.toml')
-          s = p.read_text()
-          ka = s.split('kernel_args = [', 1)[1].split(']', 1)[0]
-          assert '"data-reset=1"' not in ka and '"use_contiguous_hint=0"' not in ka, 'diag arg already present in kernel_args'
-          old_usb = '  # "usb=1",  # dropped: command line 1003 > 1000 limit (997 without it); USB debug is qcom-usb-debug=1/qcom-usb-ctl=1\n'
-          assert old_usb in s, 'usb comment anchor not found'
-          s = s.replace(old_usb, '  "usb=1",\n', 1)
-          q = '  "qcom-usb-debug=1",\n'
-          assert q in s, 'qcom arg not found'
-          s = s.replace(q, '  # "qcom-usb-debug=1",\n  "use_contiguous_hint=0",\n', 1)
-          for drop in ['  "sched_preemption_disable_debug_mode=0",\n', '  "interrupt-masked-debug-mode=0",\n']:
-              assert drop in s, 'cmdline trim anchor not found: ' + drop
-              s = s.replace(drop, '', 1)
-          p.write_text(s)
-          print('r76 cmdline: usb=1 Apple USB; qcom-usb-debug commented; use_contiguous_hint=0; no data-reset')
-          PY
-          grep -n 'qcom-usb\|"usb=1"\|use_contiguous_hint\|debug_mode' board.toml || true
-      - name: fix protectionBits display slot for latest main
-        working-directory: UniXNU-fuxi
-        run: |
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          p = Path('scripts/build-fuxi-legacy-display-27.py')
-          s = p.read_text()
-          anchor = "    'create_default_fb_surface': 'void create_default_fb_surface()',\n"
-          if "'protectionBits': 'uint64_t protectionBits()'" not in s:
-              assert anchor in s, 'display prototypes anchor not found'
-              s = s.replace(anchor, anchor + "    'protectionBits': 'uint64_t protectionBits()',\n", 1)
-              p.write_text(s)
-          fp = Path('scripts/legacy-display-24A446-v57ap.json')
-          j = json.loads(fp.read_text())
-          j['methods']['protectionBits'] = 263
-          j['names']['protectionBits'] = ['protectionBits_009974', 'Ev']
-          fp.write_text(json.dumps(j, indent=1) + '\n')
-          print('protectionBits -> slot 263 / diversity 0x3ede (protectionBits_009974)')
-          PY
-          grep -n "protectionBits" scripts/build-fuxi-legacy-display-27.py | head || true
-      - name: r76 on-screen panic diagnostic (GPU/watchdog state at 75s)
-        working-directory: UniXNU-fuxi
-        run: |
-          python3 - <<'PY'
-          import base64
-          exec(base64.b64decode("""          ZnJvbSBwYXRobGliIGltcG9ydCBQYXRoCmltcG9ydCBzeXMKCnAgPSBQYXRoKHN5cy5hcmd2WzFdIGlmIGxlbihzeXMuYXJndikg
-          PiAxIGVsc2UgJ3BhY2thZ2UvTGVnYWN5RGlzcGxheVByb2JlLmNwcCcpCnMgPSBwLnJlYWRfdGV4dCgpCgphbmNob3IgPSAnI2lu
-          Y2x1ZGUgPGtlcm4vdGhyZWFkLmg+XG4nCmFzc2VydCBhbmNob3IgaW4gcywgJ3RocmVhZC5oIGluY2x1ZGUgbm90IGZvdW5kJwpp
-          ZiAnI2luY2x1ZGUgPGtlcm4vZGVidWcuaD4nIG5vdCBpbiBzOgogICAgcyA9IHMucmVwbGFjZShhbmNob3IsIGFuY2hvciArICcj
-          aW5jbHVkZSA8a2Vybi9kZWJ1Zy5oPlxuJywgMSkKCm9sZCA9ICdleHRlcm4gIkMiIHZvbGF0aWxlIGludCBuYXRpdmVfZ3B1X2Fk
-          ZG9uX3N0YWdlLCBuYXRpdmVfZ3B1X2FkZG9uX3N0YXR1cztcbicKbmV3ID0gKCdleHRlcm4gIkMiIHZvbGF0aWxlIGludCBuYXRp
-          dmVfZ3B1X2FkZG9uX3N0YWdlLCBuYXRpdmVfZ3B1X2FkZG9uX3N0YXR1cywgJwogICAgICAgJ25hdGl2ZV9ncHVfYWRkb24yX3N0
-          YWdlLCBuYXRpdmVfZ3B1X2FkZG9uMl9zdGF0dXM7XG4nKQphc3NlcnQgb2xkIGluIHMsICdhZGRvbiBleHRlcm4gbm90IGZvdW5k
-          JwpzID0gcy5yZXBsYWNlKG9sZCwgbmV3LCAxKQoKb2xkID0gKCcgICAgICAgIGlmIChmYWxzZSAmJiBrZXJuZWxfdGhyZWFkX3N0
-          YXJ0KGZ1eGlEaXNwbGF5RGlhZ1RocmVhZCwgbnVsbHB0ciwgJnRocmVhZCkgPT0gS0VSTl9TVUNDRVNTKSAnCiAgICAgICAndGhy
-          ZWFkX2RlYWxsb2NhdGUodGhyZWFkKTsnKQpuZXcgPSAoJyAgICAgICAgaWYgKGtlcm5lbF90aHJlYWRfc3RhcnQoZnV4aURpc3Bs
-          YXlEaWFnVGhyZWFkLCBudWxscHRyLCAmdGhyZWFkKSA9PSBLRVJOX1NVQ0NFU1MpICcKICAgICAgICd0aHJlYWRfZGVhbGxvY2F0
-          ZSh0aHJlYWQpOycpCmFzc2VydCBvbGQgaW4gcywgJ2RpYWcgdGhyZWFkIGd1YXJkIG5vdCBmb3VuZCcKcyA9IHMucmVwbGFjZShv
-          bGQsIG5ldywgMSkKCnN0YXJ0ID0gcy5pbmRleCgnc3RhdGljIHZvaWQgZnV4aURpc3BsYXlEaWFnVGhyZWFkKHZvaWQgKiwgd2Fp
-          dF9yZXN1bHRfdCkgeycpCmVuZCA9IHMuaW5kZXgoJ3ZvaWQgbmF0aXZlX2xlZ2FjeV9kaXNwbGF5X2xhdGVfcHJvYmUodm9pZCkg
-          eycsIHN0YXJ0KQpuZXdmbiA9IHInJydzdGF0aWMgdm9pZCBmdXhpRGlzcGxheURpYWdUaHJlYWQodm9pZCAqLCB3YWl0X3Jlc3Vs
-          dF90KSB7CiAgICB0aHJlYWRfc2V0X3RocmVhZF9uYW1lKGN1cnJlbnRfdGhyZWFkKCksICJmdXhpLXBhbmljLWRpYWciKTsKICAg
-          IElPU2xlZXAoNzUwMDApOwogICAgY29uc3QgdW5zaWduZWQgc2VjID0gNzU7CiAgICBkaXNhYmxlQ29uc29sZU91dHB1dCA9IEZB
-          TFNFOwogICAgcHJpbnRmKCJcbj09PSBmdXhpLWRpc3BsYXktZGlhZyAodD0ldXMpID09PVxuIiwgc2VjKTsKICAgIHByaW50Zigi
-          ZGlzcGxheTogc3RhZ2U9JXUgbWV0YT0lZCBpbml0PSV1IHN1cmY9JWQvJXUgZHQ9JXUgcHJvYmU9JXUgc3RhcnQ9JXUgc2NhbGU9
-          JWQgeGZlcj0ldVxuIiwKICAgICAgICAgICBuYXRpdmVfbGVnYWN5X3N0YWdlLCBuYXRpdmVfbGVnYWN5X21ldGFfc3RhdHVzLCBu
-          YXRpdmVfbGVnYWN5X2luaXRfcmVzdWx0LAogICAgICAgICAgIG5hdGl2ZV9sZWdhY3lfc3VyZmFjZV9zdGF0dXMsIG5hdGl2ZV9s
-          ZWdhY3lfc3VyZmFjZV9mb3VuZCwgbmF0aXZlX2xlZ2FjeV9kdF9hdHRhY2hlZCwKICAgICAgICAgICBuYXRpdmVfbGVnYWN5X3By
-          b2JlX21hdGNoLCBuYXRpdmVfbGVnYWN5X3N0YXJ0X3Jlc3VsdCwgbmF0aXZlX2xlZ2FjeV91bml0X3NjYWxlX3N0YXR1cywKICAg
-          ICAgICAgICBuYXRpdmVfbGVnYWN5X3RyYW5zZmVyX2NhbGxzKTsKICAgIHByaW50ZigiYWtzOiBzdGFnZT0ldSBzdGF0dXM9MHgl
-          eCBvcGVucz0ldSBjYWxscz0ldSB8IHdhdGNoZG9nX3BvbGljeT0lZFxuIiwKICAgICAgICAgICBuYXRpdmVfa2V5ZXZlbnRzX3N0
-          YWdlLCAodW5zaWduZWQpbmF0aXZlX2tleWV2ZW50c19zdGF0dXMsCiAgICAgICAgICAgbmF0aXZlX2Frc19vcGVucywgbmF0aXZl
-          X2Frc19jYWxscywgc2hlbmdfd2F0Y2hkb2dfcG9saWN5X3N0YXR1cyk7CiAgICBwcmludGYoImdwdTogc3RhZ2U9MHgleCBtZXRh
-          bD0ldSBkb25lPSV1IGFkZG9uPSVkLzB4JXggYWRkb24yPSVkLzB4JXggemFwPSVkKCVkLCVkLCVkLCVkKVxuIiwKICAgICAgICAg
-          ICBuYXRpdmVfZ3B1X3Bvd2VyX3N0YWdlLCBuYXRpdmVfZ3B1X21ldGFsX3N0YWdlLCBuYXRpdmVfZ3B1X3Byb2JlX2RvbmUsCiAg
-          ICAgICAgICAgbmF0aXZlX2dwdV9hZGRvbl9zdGFnZSwgKHVuc2lnbmVkKW5hdGl2ZV9ncHVfYWRkb25fc3RhdHVzLAogICAgICAg
-          ICAgIG5hdGl2ZV9ncHVfYWRkb24yX3N0YWdlLCAodW5zaWduZWQpbmF0aXZlX2dwdV9hZGRvbjJfc3RhdHVzLAogICAgICAgICAg
-          IG5hdGl2ZV9ncHVfemFwWzBdLCBuYXRpdmVfZ3B1X3phcFsxXSwgbmF0aXZlX2dwdV96YXBbM10sIG5hdGl2ZV9ncHVfemFwWzVd
-          LCBuYXRpdmVfZ3B1X3phcFs3XSk7CiAgICBmb3IgKHVuc2lnbmVkIHNsb3QgPSAyOyBzbG90IDwgODsgKytzbG90KSB7CiAgICAg
-          ICAgaWYgKGJvb3RfcHJvZ3Jlc3NfZXh0W3Nsb3RdWzBdKSBwcmludGYoImdwdS1yb3dbJXVdOiAlLjQ3c1xuIiwgc2xvdCwgYm9v
-          dF9wcm9ncmVzc19leHRbc2xvdF0pOwogICAgfQogICAgY2hhciBwbVs3MjBdOwogICAgc25wcmludGYocG0sIHNpemVvZiBwbSwK
-          ICAgICAgICAgICAgICJzdGFnZT0ldSB4ZmVyPSV1IHdkPSVkIGdwdT0leC8ldS8ldSBhZGQ9JWQvJXgvJWQvJXggemFwPSVkLCVk
-          LCVkLCVkLCVkIHwgcjI9JS40N3MgfCByMz0lLjQ3cyB8IHI0PSUuNDdzIHwgcjU9JS40N3MgfCByNj0lLjQ3cyB8IHI3PSUuNDdz
-          IiwKICAgICAgICAgICAgIG5hdGl2ZV9sZWdhY3lfc3RhZ2UsIG5hdGl2ZV9sZWdhY3lfdHJhbnNmZXJfY2FsbHMsIHNoZW5nX3dh
-          dGNoZG9nX3BvbGljeV9zdGF0dXMsCiAgICAgICAgICAgICBuYXRpdmVfZ3B1X3Bvd2VyX3N0YWdlLCBuYXRpdmVfZ3B1X21ldGFs
-          X3N0YWdlLCBuYXRpdmVfZ3B1X3Byb2JlX2RvbmUsCiAgICAgICAgICAgICBuYXRpdmVfZ3B1X2FkZG9uX3N0YWdlLCAodW5zaWdu
-          ZWQpbmF0aXZlX2dwdV9hZGRvbl9zdGF0dXMsCiAgICAgICAgICAgICBuYXRpdmVfZ3B1X2FkZG9uMl9zdGFnZSwgKHVuc2lnbmVk
-          KW5hdGl2ZV9ncHVfYWRkb24yX3N0YXR1cywKICAgICAgICAgICAgIG5hdGl2ZV9ncHVfemFwWzBdLCBuYXRpdmVfZ3B1X3phcFsx
-          XSwgbmF0aXZlX2dwdV96YXBbM10sIG5hdGl2ZV9ncHVfemFwWzVdLCBuYXRpdmVfZ3B1X3phcFs3XSwKICAgICAgICAgICAgIGJv
-          b3RfcHJvZ3Jlc3NfZXh0WzJdLCBib290X3Byb2dyZXNzX2V4dFszXSwgYm9vdF9wcm9ncmVzc19leHRbNF0sCiAgICAgICAgICAg
-          ICBib290X3Byb2dyZXNzX2V4dFs1XSwgYm9vdF9wcm9ncmVzc19leHRbNl0sIGJvb3RfcHJvZ3Jlc3NfZXh0WzddKTsKICAgIHBh
-          bmljKCJGVVhJX0RJQUcgJXMiLCBwbSk7Cn0KCicnJwpzID0gc1s6c3RhcnRdICsgbmV3Zm4gKyBzW2VuZDpdCnAud3JpdGVfdGV4
-          dChzKQpwcmludCgncGF0Y2hlZCcsIHAsICdieXRlcycsIGxlbihzKSk=""").decode())
-          PY
-          grep -n 'fuxi-panic-diag\|FUXI_DIAG' package/LegacyDisplayProbe.cpp
-      - name: r73 watchdog patch only (nonfatal panic; upstream BootWatchdogPolicy untouched)
-        working-directory: UniXNU-fuxi
-        run: |
-          python3 - <<'PY'
-          import base64
-          from pathlib import Path
-          pb = base64.b64decode("""          ZGlmZiAtLWdpdCBhL2JzZC9rZXJuL2tlcm5fZXhlYy5jIGIvYnNkL2tlcm4va2Vybl9leGVjLmMKLS0tIGEvYnNkL2tlcm4va2Vybl9leGVjLm
-          MKKysrIGIvYnNkL2tlcm4va2Vybl9leGVjLmMKQEAgLTkxNjQsMTQgKzkxNjQsMTIgQEAgbG9hZF9pbml0X3Byb2dyYW0ocHJvY190IHApCiAJ
-          Ym9vdF9wcm9ncmVzc19zdGFnZSgiRGF0YSBtb3VudCBlbnRlciIpOwogCWludCBkYXRhX2Vycm9yID0gbmF0aXZlX293bmVyX2RhdGFfcHJlcG
-          FyZShwLCAodXNlcl9hZGRyX3Qpc2NyYXRjaF9hZGRyKTsKIAlib290X3Byb2dyZXNzX3N0YWdlKCJEYXRhIG1vdW50IHJldHVybmVkIik7CiAJ
-          aWYgKGRhdGFfZXJyb3IpIHBhbmljKCJvZmZsaW5lIHNjcmF0Y2ggRGF0YSBtb3VudCBmYWlsZWQ6ICVkIiwgZGF0YV9lcnJvcik7Ci0jaWYgZG
-          VmaW5lZChYTlVfQk9PVF9QUk9HUkVTUykgJiYgWE5VX0JPT1RfUFJPR1JFU1MKIAlleHRlcm4gaW50IHNoZW5nX2Jvb3Rfd2F0Y2hkb2dfcG9s
-          aWN5KHZvaWQgKiwgdWludDY0X3QpOwogCWJvb3RfcHJvZ3Jlc3Nfc3RhZ2UoInRlbXBvcmFyeSB3YXRjaGRvZyBsYXVuY2ggcG9saWN5IGVudG
-          VyIik7CiAJaW50IHBvbGljeV9lcnJvcj1zaGVuZ19ib290X3dhdGNoZG9nX3BvbGljeShwLCAodWludDY0X3Qpc2NyYXRjaF9hZGRyKTsKLQlp
-          ZiAocG9saWN5X2Vycm9yKSBwYW5pYygic2hlbmcgd2F0Y2hkb2cgbGF1bmNoIHBvbGljeSBmYWlsZWQ6ICVkIiwgcG9saWN5X2Vycm9yKTsKKw
-          lpZiAocG9saWN5X2Vycm9yKSBwcmludGYoInNoZW5nIHdhdGNoZG9nIGxhdW5jaCBwb2xpY3kgZmFpbGVkOiAlZCAoY29udGludWluZylcbiIs
-          IHBvbGljeV9lcnJvcik7CiAJYm9vdF9wcm9ncmVzc19zdGFnZSgidGVtcG9yYXJ5IHdhdGNoZG9nIGxhdW5jaCBwb2xpY3kgcmVhZHkiKTsKLS
-          NlbmRpZgogI2VuZGlmCiAjaWYgQ09ORklHX01FTU9SWVNUQVRVUwogCSh2b2lkKSBtZW1vcnlzdGF0dXNfaW5pdF9hdF9ib290X3NuYXBzaG90
-          KCk7Cg==""")
-          cb = base64.b64decode("""          Ly8gU1BEWC1MaWNlbnNlLUlkZW50aWZpZXI6IE1JVAovLyBFeHBsaWNpdCB0ZW1wb3JhcnkgYnJpbmctdXAgcG9saWN5IGZvciBhbiB1bmF2YW
-          lsYWJsZSB3YXRjaGRvZyBiYWNrZW5kIGFuZAovLyBoZWF2eSBmaXJzdC1ib290IGRhZW1vbnMgKHdhdGNoZG9nZCwgZmFpcnBsYXlkLkEyLCBh
-          ZGlkLCBldGMuKS4KLy8gUnVucyBhZnRlciB3cml0YWJsZSBzY3JhdGNoIERhdGEgbW91bnRzLCBiZWZvcmUgdGhlIHVuY2hhbmdlZCBsYXVuY2
-          hkIGV4ZWMuCiNpbmNsdWRlIDxzeXMvcGFyYW0uaD4KI2luY2x1ZGUgPHN5cy9zeXN0bS5oPgojaW5jbHVkZSA8c3lzL3Byb2MuaD4KI2luY2x1
-          ZGUgPHN5cy9zeXNwcm90by5oPgojaW5jbHVkZSA8c3lzL2ZjbnRsLmg+CiNpbmNsdWRlIDxzeXMvc3RhdC5oPgojaW5jbHVkZSA8cGV4cGVydC
-          9wZXhwZXJ0Lmg+CgovLyBmdXhpIGhhcmR3YXJlIHdhdGNoZG9nIChmcm9tIHlpZ2V6aG9uZzAxMS1vcHMvaW9zLWZ1eGksIGluY2x1ZGVkIGJl
-          bG93KQpzdGF0aWMgdm9pZCBmdXhpX2h3ZHRfc3RhcnQodm9pZCk7CgpzdGF0aWMgY29uc3QgY2hhciBwb2xpY3lfaGVhZFtdID0KICI8P3htbC
-          B2ZXJzaW9uPVwiMS4wXCIgZW5jb2Rpbmc9XCJVVEYtOFwiPz5cbiIKICI8IURPQ1RZUEUgcGxpc3QgUFVCTElDIFwiLS8vQXBwbGUvL0RURCBQ
-          TElTVCAxLjAvL0VOXCIgXCJodHRwOi8vd3d3LmFwcGxlLmNvbS9EVERzL1Byb3BlcnR5TGlzdC0xLjAuZHRkXCI+XG4iCiAiPHBsaXN0IHZlcn
-          Npb249XCIxLjBcIj48ZGljdD4iOwpzdGF0aWMgY29uc3QgY2hhciBwb2xpY3lfd2F0Y2hkb2dkW10gPSAiPGtleT5jb20uYXBwbGUud2F0Y2hk
-          b2dkPC9rZXk+PHRydWUvPiI7CnN0YXRpYyBjb25zdCBjaGFyIHBvbGljeV90YWlsW10gPSAiPC9kaWN0PjwvcGxpc3Q+XG4iOwpzdGF0aWMgY2
-          9uc3QgY2hhciBsaXRlX2pvYnNbXSA9CiAiY29tLmFwcGxlLkNvbW1DZW50ZXIsIiAgIC8qIGZ1eGk6IENvbW1DZW50ZXIgc3RheXMgZGlzYWJs
-          ZWQgKG5vIGNlbGx1bGFyKTsgbG9jYXRpb25kIGVuYWJsZWQgZm9yIEdOU1MgKi8KICJjb20uYXBwbGUucGhvdG9hbmFseXNpc2QsY29tLmFwcG
-          xlLm1lZGlhYW5hbHlzaXNkLGNvbS5hcHBsZS5tZWRpYXN0cmVhbS5tc3RyZWFtZCxjb20uYXBwbGUuaWNsb3VkLnNlYXJjaHBhcnR5ZCwiCiAi
-          Y29tLmFwcGxlLmZpbmRteS5maW5kbXliZWFjb25pbmdkLGNvbS5hcHBsZS5mYW1pbHljaXJjbGVkLGNvbS5hcHBsZS5maW5hbmNlZCxjb20uYX
-          BwbGUuc29mdHdhcmV1cGRhdGVzZXJ2aWNlc2QsIgogImNvbS5hcHBsZS5uZG9hZ2VudCxjb20uYXBwbGUuYmlvbWVzeW5jZCxjb20uYXBwbGUu
-          ZW1haWwubWFpbGQsY29tLmFwcGxlLmV5ZXJlbGllZmQsIgogImNvbS5hcHBsZS5mYWlycGxheWQuQTIsY29tLmFwcGxlLnBhc3NkLGNvbS5hcH
-          BsZS5tb2JpbGUub2JsaXRlcmF0aW9uLGNvbS5hcHBsZS5jb3JlZHVldGQsIgogImNvbS5hcHBsZS5QZXJmUG93ZXJTZXJ2aWNlcyxjb20uYXBw
-          bGUuUGVyZlBvd2VyU2VydmljZXNFeHRlbmRlZCxjb20uYXBwbGUucGVyZnBvd2VybWV0cmljZCxjb20uYXBwbGUuc2lyaWluZmVyZW5jZWQsIg
-          ogImNvbS5hcHBsZS5zaXJpa25vd2xlZGdlZCxjb20uYXBwbGUuc2lyaWFjdGlvbnNkLGNvbS5hcHBsZS5kdWV0ZXhwZXJ0ZCxjb20uYXBwbGUu
-          bW9kZWxjYXRhbG9nZCwiCiAiY29tLmFwcGxlLmNvcmVzeW1ib2xpY2F0aW9uZCxjb20uYXBwbGUuYW9uc2Vuc2VkLCIKICJjb20uYXBwbGUuZn
-          NraXRkLGNvbS5hcHBsZS5mc2tpdC5mc2tpdGQsY29tLmFwcGxlLkZTS2l0LmZza2l0ZCxjb20uYXBwbGUucGZkLGNvbS5hcHBsZS5uZWFyYnlk
-          LGNvbS5hcHBsZS5tb2JpbGUuYmFja3VwZCxjb20uYXBwbGUuYmFja3VwZCxjb20uYXBwbGUubHNrZGQsIgogImNvbS5hcHBsZS5tb21lbnRzZC
-          xjb20uYXBwbGUuYWRwcml2YWN5ZCxjb20uYXBwbGUuZml0bmVzc2NvYWNoaW5nZCxjb20uYXBwbGUubWV0cmlja2l0ZCxjb20uYXBwbGUuc3lt
-          cHRvbXNkLWRpYWcsY29tLmFwcGxlLkFTUENhcnJ5TG9nLCIKIC8qIGZ1eGkgcjQwNDogb3JnLnVuaXhudS5mdXhpLmxvZ2R1bXAgcnVuczogaX
-          QgaXMgdGhlIHNlbnNvciBzZXJ2aWNlIG5vdzsgaXRzIG9zX2xvZyByZWxheSBuZWVkcyBldGMvbG9nZHVtcC9yZWxheSBpbiB0aGUgYWRkLW9u
-          ICovCiAiY29tLmFwcGxlLmFpcnBsYXlkIjsgICAvKiBmdXhpIHIzMTY6IFNJR1NFR1YgcmVzcGF3biBsb29wICh+MTMgcGVyIGJvb3QpLCBuby
-          BBaXJQbGF5IGhhcmR3YXJlIHBhdGggKi8KCnN0YXRpYyBjaGFyIHBvbGljeVs0MDk2XSwgam9ic1syMDBdLCBlbmFibGVfam9ic1syMDBdOwp2
-          b2xhdGlsZSBpbnQgc2hlbmdfd2F0Y2hkb2dfcG9saWN5X3N0YXR1cyA9IC0xOwoKc3RhdGljIGludCBzaGVuZ19ib290X3NldHVwX3Jlc2V0KH
-          Byb2NfdCBwLCB1aW50NjRfdCBzY3JhdGNoKSB7CiBzdGF0aWMgY29uc3QgY2hhciAqY29uc3QgZmlsZXNbXSA9IHsKICAiL3ByaXZhdGUvdmFy
-          L21vYmlsZS9MaWJyYXJ5L1ByZWZlcmVuY2VzL2NvbS5hcHBsZS5wdXJwbGVidWRkeS5wbGlzdCIsCiAgIi9wcml2YXRlL3Zhci9tb2JpbGUvTG
-          licmFyeS9QcmVmZXJlbmNlcy9jb20uYXBwbGUucHVycGxlYnVkZHkubm90YmFja2VkdXAucGxpc3QifTsKIGZvciAodW5zaWduZWQgaSA9IDA7
-          IGkgPCBzaXplb2YoZmlsZXMpIC8gc2l6ZW9mKGZpbGVzWzBdKTsgKytpKSB7CiAgaW50MzJfdCByZXN1bHQgPSAwOwogIGludCBlcnJvciA9IG
-          NvcHlvdXQoZmlsZXNbaV0sIHNjcmF0Y2gsIHN0cmxlbihmaWxlc1tpXSkgKyAxKTsKICBpZiAoZXJyb3IpIHJldHVybiBlcnJvcjsKICBzdHJ1
-          Y3QgdW5saW5rX2FyZ3Mgcm0gPSB7LnBhdGggPSBzY3JhdGNofTsKICBlcnJvciA9IHVubGluayhwLCAmcm0sICZyZXN1bHQpOwogIGlmIChlcn
-          JvciAmJiBlcnJvciAhPSBFTk9FTlQpIHJldHVybiBlcnJvcjsKIH0KIHJldHVybiAwOwp9CgpzdGF0aWMgaW50IGFwcGVuZF9qb2Jfc3RhdGUo
-          Y29uc3QgY2hhciAqKmN1cnNvciwgaW50IGRpc2FibGVkKSB7CiBjb25zdCBjaGFyICpjID0gKmN1cnNvciwgKmUgPSBjOwogd2hpbGUgKCplIC
-          YmICplICE9ICcsJykgKytlOwogaWYgKGUgPiBjKSB7CiAgaWYgKHN0cmxjYXQocG9saWN5LCAiPGtleT4iLCBzaXplb2YocG9saWN5KSkgPj0g
-          c2l6ZW9mKHBvbGljeSkpIHJldHVybiBFSU5WQUw7CiAgc2l6ZV90IGF0ID0gc3RybGVuKHBvbGljeSk7CiAgaWYgKGF0ICsgKHNpemVfdCkoZS
-          AtIGMpICsgMSA+PSBzaXplb2YocG9saWN5KSkgcmV0dXJuIEVJTlZBTDsKICBtZW1jcHkocG9saWN5ICsgYXQsIGMsIChzaXplX3QpKGUgLSBj
-          KSk7CiAgcG9saWN5W2F0ICsgKHNpemVfdCkoZSAtIGMpXSA9IDA7CiAgaWYgKHN0cmxjYXQocG9saWN5LCBkaXNhYmxlZCA/ICI8L2tleT48dH
-          J1ZS8+IiA6ICI8L2tleT48ZmFsc2UvPiIsIHNpemVvZihwb2xpY3kpKSA+PSBzaXplb2YocG9saWN5KSkgcmV0dXJuIEVJTlZBTDsKIH0KICpj
-          dXJzb3IgPSAqZSA/IGUgKyAxIDogZTsKIHJldHVybiAwOwp9CgpzdGF0aWMgaW50IGFwcGVuZF9qb2IoY29uc3QgY2hhciAqKmN1cnNvcikgey
-          ByZXR1cm4gYXBwZW5kX2pvYl9zdGF0ZShjdXJzb3IsIDEpOyB9CgovLyBSZWFkIHRoZSBvbi1kaXNrIGRpc2FibGVkLnBsaXN0IGFuZCByZXBv
-          cnQgd2hldGhlciBpdCBhbHJlYWR5IGNhcnJpZXMgdGhpcyBib290J3MgcG9saWN5LgpzdGF0aWMgaW50IHBvbGljeV9vbl9kaXNrX21hdGNoZX
-          MocHJvY190IHAsIHVpbnQ2NF90IHNjcmF0Y2gpIHsKIHN0YXRpYyBjaGFyIG9uZGlza1tzaXplb2YocG9saWN5KSArIDFdOwogY29uc3QgY2hh
-          ciAqcGF0aCA9ICIvcHJpdmF0ZS92YXIvZGIvY29tLmFwcGxlLnhwYy5sYXVuY2hkL2Rpc2FibGVkLnBsaXN0IjsKIHNpemVfdCBsZW4gPSBzdH
-          JsZW4ocG9saWN5KTsKIGlmICghbGVuIHx8IGxlbiA+PSBzaXplb2Yob25kaXNrKSkgcmV0dXJuIDA7CiBpZiAoY29weW91dChwYXRoLCBzY3Jh
-          dGNoLCBzdHJsZW4ocGF0aCkgKyAxKSkgcmV0dXJuIDA7CiBzdHJ1Y3Qgb3Blbl9hcmdzIHJvID0gey5wYXRoID0gc2NyYXRjaCwgLmZsYWdzID
-          0gT19SRE9OTFkgfCBPX05PRk9MTE9XLCAubW9kZSA9IDB9OwogaW50MzJfdCBmZCA9IC0xLCBjbG9zZWQgPSAwOwogaWYgKG9wZW4ocCwgJnJv
-          LCAmZmQpKSByZXR1cm4gMDsKIHVzZXJfc3NpemVfdCBnb3QgPSAwOwogc3RydWN0IHJlYWRfYXJncyByZCA9IHsuZmQgPSBmZCwgLmNidWYgPS
-          BzY3JhdGNoICsgMHgzMDAsIC5uYnl0ZSA9IGxlbiArIDF9OwogaW50IGUgPSByZWFkKHAsICZyZCwgJmdvdCk7CiBzdHJ1Y3QgY2xvc2VfYXJn
-          cyBjbCA9IHsuZmQgPSBmZH07CiBzeXNfY2xvc2UocCwgJmNsLCAmY2xvc2VkKTsKIGlmIChlIHx8IGdvdCAhPSAodXNlcl9zc2l6ZV90KWxlbi
-          kgcmV0dXJuIDA7CiBpZiAoY29weWluKHNjcmF0Y2ggKyAweDMwMCwgb25kaXNrLCBsZW4pKSByZXR1cm4gMDsKIHJldHVybiBtZW1jbXAob25k
-          aXNrLCBwb2xpY3ksIGxlbikgPT0gMDsKfQoKaW50IHNoZW5nX2Jvb3Rfd2F0Y2hkb2dfcG9saWN5KHZvaWQgKnByb2Nlc3MsIHVpbnQ2NF90IH
-          NjcmF0Y2gpIHsKIGZ1eGlfaHdkdF9zdGFydCgpOwogcHJvY190IHAgPSBwcm9jZXNzOwogaW50IGVuYWJsZWQgPSAwLCBlcnJvciA9IDAsIGZk
-          ID0gLTE7CiBpbnQzMl90IHJlc3VsdCA9IDA7CiBjb25zdCBjaGFyICpzdGVwID0gImJvb3QtYXJncyI7CiBQRV9wYXJzZV9ib290X2FyZ24oIm
-          Rpc2FibGUtd2F0Y2hkb2dkIiwgJmVuYWJsZWQsIHNpemVvZihlbmFibGVkKSk7CiBpZiAoIVBFX3BhcnNlX2Jvb3RfYXJnbigiZGlzYWJsZS1q
-          b2JzIiwgam9icywgc2l6ZW9mKGpvYnMpKSkgam9ic1swXSA9IDA7CiBqb2JzW3NpemVvZihqb2JzKSAtIDFdID0gMDsKIGlmICghUEVfcGFyc2
-          VfYm9vdF9hcmduKCJlbmFibGUtam9icyIsIGVuYWJsZV9qb2JzLCBzaXplb2YoZW5hYmxlX2pvYnMpKSkgZW5hYmxlX2pvYnNbMF0gPSAwOwog
-          ZW5hYmxlX2pvYnNbc2l6ZW9mKGVuYWJsZV9qb2JzKSAtIDFdID0gMDsKIGludCBsaXRlID0gMDsKIFBFX3BhcnNlX2Jvb3RfYXJnbigibGl0ZS
-          IsICZsaXRlLCBzaXplb2YobGl0ZSkpOwogaWYgKGxpdGUgIT0gMSAmJiBsaXRlICE9IDIpIGxpdGUgPSAwOwogaWYgKGVuYWJsZWQgIT0gMSkg
-          ZW5hYmxlZCA9IDA7CiBmb3IgKGNvbnN0IGNoYXIgKmMgPSBlbmFibGVfam9iczsgKmM7ICsrYykKICBpZiAoISgoKmMgPj0gJ2EnICYmICpjID
-          w9ICd6JykgfHwgKCpjID49ICdBJyAmJiAqYyA8PSAnWicpIHx8ICgqYyA+PSAnMCcgJiYgKmMgPD0gJzknKSB8fCAqYyA9PSAnLicgfHwgKmMg
-          PT0gJy0nIHx8ICpjID09ICcsJykpCiAgIHJldHVybiBFSU5WQUw7CiBmb3IgKGNvbnN0IGNoYXIgKmMgPSBqb2JzOyAqYzsgKytjKQogIGlmIC
-          ghKCgqYyA+PSAnYScgJiYgKmMgPD0gJ3onKSB8fCAoKmMgPj0gJ0EnICYmICpjIDw9ICdaJykgfHwgKCpjID49ICcwJyAmJiAqYyA8PSAnOScp
-          IHx8ICpjID09ICcuJyB8fCAqYyA9PSAnLScgfHwgKmMgPT0gJywnKSkKICAgcmV0dXJuIEVJTlZBTDsKIGludCBzZXR1cCA9IDAsIHJlc2V0ID
-          0gMDsKIFBFX3BhcnNlX2Jvb3RfYXJnbigic2V0dXAiLCAmc2V0dXAsIHNpemVvZihzZXR1cCkpOwogUEVfcGFyc2VfYm9vdF9hcmduKCJkYXRh
-          LXJlc2V0IiwgJnJlc2V0LCBzaXplb2YocmVzZXQpKTsKIGlmIChyZXNldCA9PSAyKSBzZXR1cCA9IDE7CiBpZiAoc2V0dXAgPT0gMSAmJiAoZX
-          Jyb3IgPSBzaGVuZ19ib290X3NldHVwX3Jlc2V0KHAsIHNjcmF0Y2gpKSkgewogIHNoZW5nX3dhdGNoZG9nX3BvbGljeV9zdGF0dXMgPSBlcnJv
-          cjsKICBwcmludGYoImZ1eGkgc2V0dXAgZmxhZ3MgcmVzZXQgZmFpbGVkOiAlZFxuIiwgZXJyb3IpOwogIHJldHVybiBlcnJvcjsKIH0KIGlmIC
-          ghZW5hYmxlZCAmJiAham9ic1swXSAmJiAhZW5hYmxlX2pvYnNbMF0gJiYgIWxpdGUpIHsKICBzaGVuZ193YXRjaGRvZ19wb2xpY3lfc3RhdHVz
-          ID0gMDsKICByZXR1cm4gMDsKIH0KIHBvbGljeVswXSA9IDA7CiBzdHJsY2F0KHBvbGljeSwgcG9saWN5X2hlYWQsIHNpemVvZihwb2xpY3kpKT
-          sKIGlmIChlbmFibGVkKSBzdHJsY2F0KHBvbGljeSwgcG9saWN5X3dhdGNoZG9nZCwgc2l6ZW9mKHBvbGljeSkpOwogaWYgKGxpdGUpIGZvciAo
-          Y29uc3QgY2hhciAqYyA9IGxpdGVfam9iczsgKmM7KSB7IGlmICgoZXJyb3IgPSBhcHBlbmRfam9iKCZjKSkpIHJldHVybiBlcnJvcjsgfQogaW
-          YgKGxpdGUgPT0gMikgewogIGNvbnN0IGNoYXIgKmljb25fYWdlbnQgPSAiY29tLmFwcGxlLmljb25zZXJ2aWNlcy5pY29uc2VydmljZXNhZ2Vu
-          dCI7CiAgaWYgKChlcnJvciA9IGFwcGVuZF9qb2IoJmljb25fYWdlbnQpKSkgcmV0dXJuIGVycm9yOwogfQogZm9yIChjb25zdCBjaGFyICpjID
-          0gam9iczsgKmM7KSB7IGlmICgoZXJyb3IgPSBhcHBlbmRfam9iKCZjKSkpIHJldHVybiBlcnJvcjsgfQogZm9yIChjb25zdCBjaGFyICpjID0g
-          ZW5hYmxlX2pvYnM7ICpjOykgeyBpZiAoKGVycm9yID0gYXBwZW5kX2pvYl9zdGF0ZSgmYywgMCkpKSByZXR1cm4gZXJyb3I7IH0KIHN0cmxjYX
-          QocG9saWN5LCBwb2xpY3lfdGFpbCwgc2l6ZW9mKHBvbGljeSkpOwogY29uc3QgY2hhciAqZGlyZWN0b3J5ID0gIi9wcml2YXRlL3Zhci9kYi9j
-          b20uYXBwbGUueHBjLmxhdW5jaGQiOwogY29uc3QgY2hhciAqcGF0aCA9ICIvcHJpdmF0ZS92YXIvZGIvY29tLmFwcGxlLnhwYy5sYXVuY2hkL2
-          Rpc2FibGVkLnBsaXN0IjsKIHN0ZXAgPSAiY29weW91dC1kaXIiOwogaWYgKChlcnJvciA9IGNvcHlvdXQoZGlyZWN0b3J5LCBzY3JhdGNoLCBz
-          dHJsZW4oZGlyZWN0b3J5KSArIDEpKSkgZ290byBkb25lOwogc3RydWN0IG1rZGlyX2FyZ3MgbWQgPSB7LnBhdGggPSBzY3JhdGNoLCAubW9kZS
-          A9IDA3NTV9Owogc3RlcCA9ICJta2RpciI7CiBlcnJvciA9IG1rZGlyKHAsICZtZCwgJnJlc3VsdCk7CiBpZiAoZXJyb3IgJiYgZXJyb3IgIT0g
-          RUVYSVNUKSBnb3RvIGRvbmU7CiBzdGVwID0gImNvcHlvdXQtcGF0aCI7CiBpZiAoKGVycm9yID0gY29weW91dChwYXRoLCBzY3JhdGNoLCBzdH
-          JsZW4ocGF0aCkgKyAxKSkpIGdvdG8gZG9uZTsKIHN0cnVjdCBvcGVuX2FyZ3Mgb3AgPSB7LnBhdGggPSBzY3JhdGNoLCAuZmxhZ3MgPSBPX1dS
-          T05MWSB8IE9fQ1JFQVQgfCBPX1RSVU5DIHwgT19OT0ZPTExPVywgLm1vZGUgPSAwNjQ0fTsKIHN0ZXAgPSAib3BlbiI7CiBpZiAoKGVycm9yID
-          0gb3BlbihwLCAmb3AsICZyZXN1bHQpKSkgZ290byBkb25lOwogZmQgPSByZXN1bHQ7CiBmb3IgKHNpemVfdCBzZW50ID0gMCwgdG90YWwgPSBz
-          dHJsZW4ocG9saWN5KTsgc2VudCA8IHRvdGFsOykgewogIHNpemVfdCBwaWVjZSA9IHRvdGFsIC0gc2VudCA8IDB4MWYwID8gdG90YWwgLSBzZW
-          50IDogMHgxZjA7CiAgc3RlcCA9ICJjb3B5b3V0LXBvbGljeSI7CiAgaWYgKChlcnJvciA9IGNvcHlvdXQocG9saWN5ICsgc2VudCwgc2NyYXRj
-          aCArIDB4MjAwLCBwaWVjZSkpKSBnb3RvIGRvbmU7CiAgc3RydWN0IHdyaXRlX2FyZ3Mgd3IgPSB7LmZkID0gZmQsIC5jYnVmID0gc2NyYXRjaC
-          ArIDB4MjAwLCAubmJ5dGUgPSBwaWVjZX07CiAgdXNlcl9zc2l6ZV90IHdyaXR0ZW4gPSAwOwogIHN0ZXAgPSAid3JpdGUiOwogIGlmICgoZXJy
-          b3IgPSB3cml0ZShwLCAmd3IsICZ3cml0dGVuKSkpIGdvdG8gZG9uZTsKICBpZiAod3JpdHRlbiAhPSAodXNlcl9zc2l6ZV90KXBpZWNlKSB7IG
-          Vycm9yID0gRUlPOyBzdGVwID0gIndyaXRlLXNob3J0IjsgZ290byBkb25lOyB9CiAgc2VudCArPSBwaWVjZTsKIH0KIHN0ZXAgPSAiZmNob3du
-          IjsKIHN0cnVjdCBmY2hvd25fYXJncyBvd25lciA9IHsuZmQgPSBmZCwgLnVpZCA9IDAsIC5naWQgPSAwfTsKIGlmICgoZXJyb3IgPSBmY2hvd2
-          4ocCwgJm93bmVyLCAmcmVzdWx0KSkpIGdvdG8gZG9uZTsKIHN0ZXAgPSAiZmNobW9kIjsKIHN0cnVjdCBmY2htb2RfYXJncyBtb2RlID0gey5m
-          ZCA9IGZkLCAubW9kZSA9IDA2NDR9OwogaWYgKChlcnJvciA9IGZjaG1vZChwLCAmbW9kZSwgJnJlc3VsdCkpKSBnb3RvIGRvbmU7CiBzdGVwID
-          0gImZzeW5jIjsKIHN0cnVjdCBmc3luY19hcmdzIHN5bmMgPSB7LmZkID0gZmR9OwogaWYgKChlcnJvciA9IGZzeW5jKHAsICZzeW5jLCAmcmVz
-          dWx0KSkpIGdvdG8gZG9uZTsKIHN0ZXAgPSAiZnN0YXQ2NCI7CiBzdHJ1Y3QgZnN0YXQ2NF9hcmdzIHNhID0gey5mZCA9IGZkLCAudWIgPSBzY3
-          JhdGNoICsgMHg4MDB9Owogc3RydWN0IHN0YXQ2NCBzdCA9IHswfTsKIGlmICgoZXJyb3IgPSBzeXNfZnN0YXQ2NChwLCAmc2EsICZyZXN1bHQp
-          KSB8fCAoZXJyb3IgPSBjb3B5aW4oc2EudWIsICZzdCwgc2l6ZW9mKHN0KSkpKSBnb3RvIGRvbmU7CiBzdGVwID0gInZlcmlmeS1zdGF0IjsKIG
-          lmIChzdC5zdF91aWQgIT0gMCB8fCBzdC5zdF9naWQgIT0gMCB8fCAhU19JU1JFRyhzdC5zdF9tb2RlKSB8fCAoc3Quc3RfbW9kZSAmIDA3Nzcp
-          ICE9IDA2NDQgfHwgc3Quc3Rfc2l6ZSAhPSAob2ZmX3QpKHN0cmxlbihwb2xpY3kpKSkKICBlcnJvciA9IEVJTlZBTDsKZG9uZToKIGlmIChmZC
-          A+PSAwKSB7CiAgc3RydWN0IGNsb3NlX2FyZ3MgY2wgPSB7LmZkID0gZmR9OwogIGludCBlID0gc3lzX2Nsb3NlKHAsICZjbCwgJnJlc3VsdCk7
-          CiAgaWYgKCFlcnJvcikgeyBlcnJvciA9IGU7IGlmIChlKSBzdGVwID0gImNsb3NlIjsgfQogfQogLy8gVGhlIHBvbGljeSBmaWxlIGZyb20gYW
-          4gZWFybGllciBib290IG1heSBhbHJlYWR5IGNhcnJ5IHRoZXNlIGV4YWN0IGJ5dGVzOiBhY2NlcHQgaXQKIC8vIGluc3RlYWQgb2YgZmFpbGlu
-          ZyB0aGUgd2hvbGUgcG9saWN5IG9uIGEgcmV3cml0ZSBlcnJvciAoZS5nLiBFQlVTWSBvbiB0aGlzIHZvbHVtZSBzdGF0ZSkuCiBpZiAoZXJyb3
-          IgJiYgcG9saWN5X29uX2Rpc2tfbWF0Y2hlcyhwLCBzY3JhdGNoKSkgewogIHByaW50ZigiZnV4aSBsYXVuY2ggcG9saWN5OiBzdGVwICclcycg
-          ZmFpbGVkICVkLCBvbi1kaXNrIGRpc2FibGVkLnBsaXN0IGFscmVhZHkgbWF0Y2hlc1xuIiwgc3RlcCwgZXJyb3IpOwogIGVycm9yID0gMDsKIH
-          0KIGlmICghZXJyb3IpIHsKICBjb25zdCBjaGFyICptYXJrZXIgPSAiL3ByaXZhdGUvdmFyL2RiL2NvbS5hcHBsZS54cGMubGF1bmNoZC9kaXNh
-          YmxlZC5taWdyYXRlZCI7CiAgc3RlcCA9ICJtYXJrZXItY29weW91dCI7CiAgZXJyb3IgPSBjb3B5b3V0KG1hcmtlciwgc2NyYXRjaCwgc3RybG
-          VuKG1hcmtlcikgKyAxKTsKICBpZiAoIWVycm9yKSB7CiAgIHN0cnVjdCBvcGVuX2FyZ3MgbWFyayA9IHsucGF0aCA9IHNjcmF0Y2gsIC5mbGFn
-          cyA9IE9fV1JPTkxZIHwgT19DUkVBVCB8IE9fRVhDTCB8IE9fTk9GT0xMT1csIC5tb2RlID0gMDY0NH07CiAgIHN0ZXAgPSAibWFya2VyLW9wZW
-          4iOwogICBlcnJvciA9IG9wZW4ocCwgJm1hcmssICZyZXN1bHQpOwogICBpZiAoIWVycm9yKSB7CiAgICBzdHJ1Y3QgY2xvc2VfYXJncyBjbCA9
-          IHsuZmQgPSByZXN1bHR9OwogICAgZXJyb3IgPSBzeXNfY2xvc2UocCwgJmNsLCAmcmVzdWx0KTsKICAgIGlmIChlcnJvcikgc3RlcCA9ICJtYX
-          JrZXItY2xvc2UiOwogICB9IGVsc2UgaWYgKGVycm9yID09IEVFWElTVCkgewogICAgZXJyb3IgPSAwOwogICB9CiAgfQogfQogc2hlbmdfd2F0
-          Y2hkb2dfcG9saWN5X3N0YXR1cyA9IGVycm9yOwogaWYgKGVycm9yKSBwcmludGYoImZ1eGkgbGF1bmNoIHBvbGljeTogJWQgYXQgc3RlcCAnJX
-          MnIChkaXNhYmxlLXdhdGNoZG9nZD0lZCBsaXRlPSVkKVxuIiwgZXJyb3IsIHN0ZXAsIGVuYWJsZWQsIGxpdGUpOwogZWxzZSBwcmludGYoImZ1
-          eGkgbGF1bmNoIHBvbGljeTogMCAoZGlzYWJsZS13YXRjaGRvZ2Q9JWQgbGl0ZT0lZClcbiIsIGVuYWJsZWQsIGxpdGUpOwogcmV0dXJuIGVycm
-          9yOwp9CgojaW5jbHVkZSAiRnV4aUh3ZHQuaW5jLmMiCg==""")
-          assert b"sheng watchdog launch policy failed: %d (continuing)" in pb
-          assert b"policy_on_disk_matches" in cb and b"com.apple.backupd" in cb
-          Path('patches/xnu/fuxi-watchdog-policy.patch').write_bytes(pb)
-          print('r73 watchdog override written (patch only)', len(pb))
-          PY
-          grep -n 'watchdog launch policy failed' patches/xnu/fuxi-watchdog-policy.patch
       - uses: actions/checkout@v4
         with:
           repository: Mrioosts/UniXNU
@@ -298,132 +60,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Mrioosts/uefi-fuxi
-          ref: main
           path: uefi-fuxi
           submodules: recursive
-      - name: fuxi 8+256 dram window
-        working-directory: uefi-fuxi
-        run: |
-          f=Platforms/Xiaomi/fuxiPkg/Library/MemoryMapLib/MemoryMapLib.c
-          python3 - "$f" <<'PY'
-          import re, sys
-          from pathlib import Path
-          path = Path(sys.argv[1])
-          text = path.read_text()
-          # 作者按 12 GB 机型把 DRAM bank 1 写成 8 GiB (0x200200000)，在这台 8+256 上越过
-          # System RAM 末尾 (0x9ffffefff)。改成正好铺到末尾的 0x13FFFF000。
-          new, n = re.subn(r'(\{"DRAM bank 1",\s*0x8C0000000,\s*)0x200200000',
-                           r'\g<1>0x13FFFF000', text)
-          if n == 0:
-              if '0x13FFFF000' in text:
-                  print('DRAM bank 1 already 0x13FFFF000')
-                  raise SystemExit(0)
-              raise SystemExit('DRAM bank 1 pattern not found: upstream MemoryMapLib.c changed, inspect manually')
-          path.write_text(new)
-          print(f'DRAM bank 1 0x200200000 -> 0x13FFFF000 ({n} site)')
-          PY
-          grep -n 'DRAM bank 1' "$f"
-      - name: prepare upstream driver patches
-        if: ${{ !inputs.root_image_only }}
-        working-directory: UniXNU-fuxi
-        run: |
-          set -euo pipefail
-          # Normalize patch files to LF: Windows-side editing can commit CRLF
-          # patch bytes, and strict `git apply` context matching then fails
-          # (e.g. XnuPrelink.patch "fileset_layout.py: patch does not apply").
-          while IFS= read -r p; do
-            if grep -q $'\r' "$p"; then
-              echo "normalize CRLF -> LF: $p"
-              tr -d '\r' < "$p" > "$p.lf" && mv "$p.lf" "$p"
-            fi
-          done < <(find "$(pwd)/upstream-patches" "$(pwd)/patches" -name '*.patch' -type f 2>/dev/null)
-          # Local builds run scripts/apply-upstream-patches.sh. Actions checks out the
-          # same submodule bases but never applied those patches, so symbols and build
-          # lists the patches add (armcpu_sample, native_legacy_anim, discard_uncommitted
-          # in the metal-bridge PATCHES list, ...) are missing at compile/link time.
-          # Mirrors one() of scripts/apply-upstream-patches.sh: a module directory
-          # that is missing (Ath12kWifi is a plain repo, not a UniXNU submodule) is
-          # cloned at the patch baseline first; components.py then resolves it
-          # in-tree (origin "base") and the build compiles the patched sources.
-          apply_patch() {
-            local name=$1 dir=$2 url base actual
-            local patch="$(pwd)/upstream-patches/${name}.patch"
-            url=$(sed -n '1s/.*against \([^ ]*\) @.*/\1/p' "$patch")
-            base=$(sed -n '1s/.* @ \([0-9a-f]\{40\}\).*/\1/p' "$patch")
-            echo "== $name -> $dir @ $base"
-            if [ ! -e "$dir/.git" ]; then
-              echo "   clone $url"
-              git clone -q "$url" "$dir"
-            fi
-            actual=$(git -C "$dir" rev-parse HEAD)
-            if [ "$actual" != "$base" ]; then
-              echo "   checkout $actual -> $base"
-              if ! git -C "$dir" cat-file -e "$base^{commit}" 2>/dev/null; then
-                git -C "$dir" fetch -q "$url" "$base"
-              fi
-              git -C "$dir" checkout -q "$base"
-            fi
-            git -C "$dir" apply --whitespace=nowarn "$patch"
-            echo "   patched"
-          }
-          pin_only() {
-            local name=$1 dir=$2 base=$3 url actual
-            url="https://github.com/UniXNU/${name}.git"
-            echo "== pin $name -> $dir @ $base"
-            if [ ! -e "$dir/.git" ]; then
-              echo "   clone $url"
-              git clone -q "$url" "$dir"
-            fi
-            actual=$(git -C "$dir" rev-parse HEAD)
-            if [ "$actual" != "$base" ]; then
-              if ! git -C "$dir" cat-file -e "$base^{commit}" 2>/dev/null; then
-                git -C "$dir" fetch -q "$url" "$base"
-              fi
-              git -C "$dir" checkout -q "$base"
-            fi
-          }
-          apply_patch ArmCpu ../UniXNU/drivers/ArmCpu
-          apply_patch GopFramebuffer ../UniXNU/drivers/GopFramebuffer
-          apply_patch Adreno740 ../UniXNU/drivers/Adreno740
-          apply_patch AdrenoMetal ../UniXNU/drivers/AdrenoMetal
-          apply_patch SoftwareAES ../UniXNU/drivers/SoftwareAES
-          apply_patch Ath12kWifi ../UniXNU/drivers/Ath12kWifi
-          apply_patch XnuPrelink ../UniXNU/kits/XnuPrelink
-          # Same pins as scripts/apply-upstream-patches.sh (no patch content).
-          pin_only DarwinBoot ../UniXNU/drivers/DarwinBoot f4fda8138f421dad6c85c7911505c74f37c83478
-          pin_only RamBlock ../UniXNU/drivers/RamBlock 847e7207056bd9d2b93543b43cc272fdf6ebf57d
-          # UniXNU.patch is based on Kerfand/UniXNU@d66ba90; Actions has Mrioosts/UniXNU.
-          # Script hunks apply cleanly; components.toml is already at the patched revision.
-          # Most important: build-adreno-metal-bridge.py must list 0090..0098 so
-          # AdrenoMetal.patch's discard_uncommitted() call can compile.
-          if ! grep -q discard_uncommitted ../UniXNU/scripts/build-adreno-metal-bridge.py; then
-            git -C ../UniXNU apply --whitespace=nowarn \
-              --include='scripts/build-adreno-metal-bridge.py' \
-              --include='scripts/build-xnu-4k-baseline.sh' \
-              --include='scripts/prepare-xnu-source.py' \
-              "$(pwd)/upstream-patches/UniXNU.patch"
-          fi
-          # QcomDwc3 is not a UniXNU submodule; clone the pinned source + patch.
-          base=f5edd26d8c539a4faff2c6de151ba4a3c8796bde
-          if [ ! -d drivers/QcomDwc3 ]; then
-            git clone -q https://github.com/UniXNU/QcomDwc3.git drivers/QcomDwc3
-            git -C drivers/QcomDwc3 checkout -q "$base"
-          fi
-          if [ ! -f drivers/QcomDwc3/.qcomdwc3-patched ]; then
-            git -C drivers/QcomDwc3 apply --whitespace=nowarn "$(pwd)/upstream-patches/QcomDwc3.patch"
-            touch drivers/QcomDwc3/.qcomdwc3-patched
-          fi
-          test -f drivers/QcomDwc3/QcomDwc3.cpp
-          # Fail fast if the symbols / build-list entries the compile needs are missing.
-          grep -q armcpu_sample ../UniXNU/drivers/ArmCpu/ArmCpu.cpp
-          grep -q native_legacy_anim ../UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp
-          grep -q discard_uncommitted ../UniXNU/drivers/AdrenoMetal/bridge/NativeMetalObjects.rs
-          grep -q 0090-discard-uncommitted-queue-reservations.patch ../UniXNU/scripts/build-adreno-metal-bridge.py
-          grep -q ath12k-no-11d-scan ../UniXNU/drivers/Ath12kWifi/tools/apply-ath12k-patches.py
-          test -f ../UniXNU/drivers/Ath12kWifi/include/nw_abi.h
-          grep -q detect_page_size ../UniXNU/kits/XnuPrelink/fileset_layout.py
-          grep -q 'def place_data' ../UniXNU/kits/XnuPrelink/fileset_layout.py
-          echo "upstream driver patches ready"
       - name: tools
         run: |
           if [ "${{ inputs.root_image_only }}" = "true" ]; then
@@ -499,8 +137,12 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: UniXNU/build/adreno-metal-bridge/ios27
-          key: m2v-bridge-ios27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/*.rs', 'UniXNU/drivers/AdrenoMetal/bridge/patches/*.patch', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll', 'UniXNU/scripts/build-adreno-metal-bridge.py') }}
+          key: m2v-bridge-ios27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/*.rs', 'UniXNU/drivers/AdrenoMetal/bridge/patches/*.patch', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU-fuxi/patches/metal2vulkan-*.patch') }}
       - name: pin ath12k freebsd sources
+        # Ath12kWifi tools/fetch-sources.py clones the branch named by source-lock.json "ref" and
+        # then requires its head to equal the locked commit. releng/15.1 moves, so the check fails
+        # as soon as upstream commits. Pre-seed deps/freebsd at the locked commit before
+        # build-wifi-userspace.py / build-ath12k-wifi.py run fetch-sources.sh.
         if: ${{ !inputs.root_image_only }}
         env:
           FREEBSD_LOCKED: 95719d8a895bf8170851e9844d9b4092b1d2b6fe
@@ -530,28 +172,18 @@ jobs:
         with:
           path: UniXNU-fuxi/.cache/firmware/qca
           key: fuxi-qca-bt-fw-${{ hashFiles('UniXNU-fuxi/firmware/bluetooth/manifest.json') }}
+      - name: restore appsync signer cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU/.cache/appsync-signer
+          key: appsync-signer-ios27-${{ hashFiles('UniXNU/scripts/appsync/signer.py', 'UniXNU/scripts/appsync/signer-sources.json', 'UniXNU/scripts/appsync/ldid-library.cpp', 'UniXNU/scripts/appsync/ldid-adhoc.patch') }}
       - name: restore os assets cache
         if: ${{ !inputs.root_image_only }}
         uses: actions/cache@v4
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
-          key: fuxi-os-assets-${{ inputs.os }}-v1
-      - name: pin ZAP hash to our local a740_zap.mbn (4d6d)
-        if: ${{ !inputs.root_image_only }}
-        working-directory: UniXNU-fuxi
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('scripts/build-fuxi-adreno740-kits.py')
-          s = p.read_text()
-          old = 'e940d474f755db3da655fcdd69a24c35d306e588b22121eb1505d7a5c132fe61'
-          new = '4d6dc27cd353e5833e18c7566e0d7f8d91e2357eb99dac1ff4915d7a581ed587'
-          assert old in s, 'e940 pin not found'
-          s = s.replace(old, new)
-          p.write_text(s)
-          print('ZAP pin -> 4d6d')
-          PY
-          grep -n FUXI_ZAP_SHA256 scripts/build-fuxi-adreno740-kits.py
+          key: fuxi-os-assets-${{ inputs.os }}-v3
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -570,10 +202,12 @@ jobs:
             --wifi \
             --audio \
             --bluetooth \
+            --appsync \
             --os "${{ inputs.os }}" \
             --os-launchd-plist "$assets/os-launchd.plist" \
             --os-bluetoothd "$assets/bluetoothd" \
             --os-bt-audio-plugin "$assets/BTAudioHALPlugin.driver" \
+            --os-appsync-root "$assets/appsync" \
             "${extra[@]}"
       - name: check rust metal bridge output
         id: bridge-output
@@ -609,7 +243,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
-          key: fuxi-data-seed-${{ inputs.os }}-60gib-v1
+          key: fuxi-data-seed-${{ inputs.os }}-119gib-v1
       - name: data seed
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -619,15 +253,11 @@ jobs:
             extra+=(--keep-dmg)
           fi
           data_dir="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root"
-          # 8+256G: dedicated 80 GiB unixnu partition. A fixed 60 GiB Data volume
-          # leaves ~19 GiB for the ~15.5 GiB root image + guard + 1 GiB reserve.
-          # Do NOT use --auto here: it requires build/userdata-root/userdata-root.json,
-          # but the root image is built later in this workflow, so --auto fails.
           python3 scripts/prepare-fuxi-data-seed.py \
             --os "${{ inputs.os }}" \
             --output "$data_dir/fuxi-data.dbr" \
             --report "$data_dir/fuxi-data.json" \
-            --gib 60 \
+            --gib 119 \
             --reuse \
             --skip-setup \
             --update-defconfig configs/fuxi_defconfig \
@@ -638,10 +268,26 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
           key: ${{ steps.data-seed-cache.outputs.cache-primary-key }}
-      - name: overlay trimmed panic screen
+      - name: enable usb debug serial mode
+        if: ${{ inputs.usb_debug && !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
         run: |
-          cp UniXNU-fuxi/scripts/xnu-panic-screen.c UniXNU/scripts/xnu-panic-screen.c
-          echo "overlaid xnu-panic-screen.c (trimmed to fit padding after memory patches)"
+          python3 - <<'PY'
+          import pathlib, tomllib
+          p = pathlib.Path('board.toml')
+          text = p.read_text()
+          old = '  "usb=1",\n'
+          new = '  "qcom-usb-debug=1",\n  "qcom-usb-ctl=1",\n'
+          if old not in text:
+              raise SystemExit('Expected "usb=1" in board.toml kernel_args')
+          updated = text.replace(old, new, 1)
+          p.write_text(updated)
+          board = tomllib.loads(updated)
+          cmdline = ' '.join(board['payload']['kernel_args'])
+          print(f'usb_debug enabled: kernel_args={len(cmdline)}/1000 B')
+          if len(cmdline) >= 1000:
+              raise SystemExit(f'kernel_args too long with usb_debug: {len(cmdline)} >= 1000')
+          PY
       - name: package
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -698,7 +344,7 @@ jobs:
         if: ${{ !inputs.root_image_only }}
         uses: actions/upload-artifact@v4
         with:
-          name: images-${{ inputs.os }}
+          name: images-${{ inputs.os }}${{ inputs.usb_debug && '-usb-debug' || '' }}
           retention-days: 7
           if-no-files-found: error
           path: |
