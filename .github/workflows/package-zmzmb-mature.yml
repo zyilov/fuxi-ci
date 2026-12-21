@@ -46,7 +46,7 @@ jobs:
           # The old external overlay tgz URL is dead (403), so verify the in-tree layout
           # instead of downloading. board.toml is committed with the 8 GB window and the
           # dedicated 80 GiB unixnu partition bounds.
-      - name: select diag usb serial (qcom-usb-debug=1) + data-reset + hwdt-boot
+      - name: r76 apple usb=1 + use_contiguous_hint=0 (no data-reset, no qcom serial)
         if: ${{ inputs.apple_usb }}
         working-directory: UniXNU-fuxi
         run: |
@@ -54,18 +54,21 @@ jobs:
           from pathlib import Path
           p = Path('board.toml')
           s = p.read_text()
-          assert '"qcom-usb-debug=1",' in s, 'qcom-usb-debug arg not found'
           ka = s.split('kernel_args = [', 1)[1].split(']', 1)[0]
           assert '"data-reset=1"' not in ka and '"use_contiguous_hint=0"' not in ka, 'diag arg already present in kernel_args'
-          s = s.replace('  "qcom-usb-debug=1",\n', '  "qcom-usb-debug=1",\n  "data-reset=1",\n  "use_contiguous_hint=0",\n', 1)
+          old_usb = '  # "usb=1",  # dropped: command line 1003 > 1000 limit (997 without it); USB debug is qcom-usb-debug=1/qcom-usb-ctl=1\n'
+          assert old_usb in s, 'usb comment anchor not found'
+          s = s.replace(old_usb, '  "usb=1",\n', 1)
+          q = '  "qcom-usb-debug=1",\n'
+          assert q in s, 'qcom arg not found'
+          s = s.replace(q, '  # "qcom-usb-debug=1",\n  "use_contiguous_hint=0",\n', 1)
           for drop in ['  "sched_preemption_disable_debug_mode=0",\n', '  "interrupt-masked-debug-mode=0",\n']:
               assert drop in s, 'cmdline trim anchor not found: ' + drop
               s = s.replace(drop, '', 1)
           p.write_text(s)
-          print('usb mode: qcom-usb-debug=1 serial; data-reset=1; use_contiguous_hint=0; trimmed debug-mode=0 args')
+          print('r76 cmdline: usb=1 Apple USB; qcom-usb-debug commented; use_contiguous_hint=0; no data-reset')
           PY
           grep -n 'qcom-usb\|"usb=1"\|use_contiguous_hint\|debug_mode' board.toml || true
-          grep -n 'owned_memory_size\|first_lba\|last_lba\|root-partition' board.toml
       - name: fix protectionBits display slot for latest main
         working-directory: UniXNU-fuxi
         run: |
@@ -87,6 +90,61 @@ jobs:
           print('protectionBits -> slot 263 / diversity 0x3ede (protectionBits_009974)')
           PY
           grep -n "protectionBits" scripts/build-fuxi-legacy-display-27.py | head || true
+      - name: r76 on-screen panic diagnostic (GPU/watchdog state at 75s)
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 - <<'PY'
+          import base64
+          exec(base64.b64decode("""          ZnJvbSBwYXRobGliIGltcG9ydCBQYXRoCmltcG9ydCBzeXMKCnAgPSBQYXRoKHN5cy5hcmd2WzFdIGlmIGxlbihzeXMuYXJndikg
+          PiAxIGVsc2UgJ3BhY2thZ2UvTGVnYWN5RGlzcGxheVByb2JlLmNwcCcpCnMgPSBwLnJlYWRfdGV4dCgpCgphbmNob3IgPSAnI2lu
+          Y2x1ZGUgPGtlcm4vdGhyZWFkLmg+XG4nCmFzc2VydCBhbmNob3IgaW4gcywgJ3RocmVhZC5oIGluY2x1ZGUgbm90IGZvdW5kJwpp
+          ZiAnI2luY2x1ZGUgPGtlcm4vZGVidWcuaD4nIG5vdCBpbiBzOgogICAgcyA9IHMucmVwbGFjZShhbmNob3IsIGFuY2hvciArICcj
+          aW5jbHVkZSA8a2Vybi9kZWJ1Zy5oPlxuJywgMSkKCm9sZCA9ICdleHRlcm4gIkMiIHZvbGF0aWxlIGludCBuYXRpdmVfZ3B1X2Fk
+          ZG9uX3N0YWdlLCBuYXRpdmVfZ3B1X2FkZG9uX3N0YXR1cztcbicKbmV3ID0gKCdleHRlcm4gIkMiIHZvbGF0aWxlIGludCBuYXRp
+          dmVfZ3B1X2FkZG9uX3N0YWdlLCBuYXRpdmVfZ3B1X2FkZG9uX3N0YXR1cywgJwogICAgICAgJ25hdGl2ZV9ncHVfYWRkb24yX3N0
+          YWdlLCBuYXRpdmVfZ3B1X2FkZG9uMl9zdGF0dXM7XG4nKQphc3NlcnQgb2xkIGluIHMsICdhZGRvbiBleHRlcm4gbm90IGZvdW5k
+          JwpzID0gcy5yZXBsYWNlKG9sZCwgbmV3LCAxKQoKb2xkID0gKCcgICAgICAgIGlmIChmYWxzZSAmJiBrZXJuZWxfdGhyZWFkX3N0
+          YXJ0KGZ1eGlEaXNwbGF5RGlhZ1RocmVhZCwgbnVsbHB0ciwgJnRocmVhZCkgPT0gS0VSTl9TVUNDRVNTKSAnCiAgICAgICAndGhy
+          ZWFkX2RlYWxsb2NhdGUodGhyZWFkKTsnKQpuZXcgPSAoJyAgICAgICAgaWYgKGtlcm5lbF90aHJlYWRfc3RhcnQoZnV4aURpc3Bs
+          YXlEaWFnVGhyZWFkLCBudWxscHRyLCAmdGhyZWFkKSA9PSBLRVJOX1NVQ0NFU1MpICcKICAgICAgICd0aHJlYWRfZGVhbGxvY2F0
+          ZSh0aHJlYWQpOycpCmFzc2VydCBvbGQgaW4gcywgJ2RpYWcgdGhyZWFkIGd1YXJkIG5vdCBmb3VuZCcKcyA9IHMucmVwbGFjZShv
+          bGQsIG5ldywgMSkKCnN0YXJ0ID0gcy5pbmRleCgnc3RhdGljIHZvaWQgZnV4aURpc3BsYXlEaWFnVGhyZWFkKHZvaWQgKiwgd2Fp
+          dF9yZXN1bHRfdCkgeycpCmVuZCA9IHMuaW5kZXgoJ3ZvaWQgbmF0aXZlX2xlZ2FjeV9kaXNwbGF5X2xhdGVfcHJvYmUodm9pZCkg
+          eycsIHN0YXJ0KQpuZXdmbiA9IHInJydzdGF0aWMgdm9pZCBmdXhpRGlzcGxheURpYWdUaHJlYWQodm9pZCAqLCB3YWl0X3Jlc3Vs
+          dF90KSB7CiAgICB0aHJlYWRfc2V0X3RocmVhZF9uYW1lKGN1cnJlbnRfdGhyZWFkKCksICJmdXhpLXBhbmljLWRpYWciKTsKICAg
+          IElPU2xlZXAoNzUwMDApOwogICAgY29uc3QgdW5zaWduZWQgc2VjID0gNzU7CiAgICBkaXNhYmxlQ29uc29sZU91dHB1dCA9IEZB
+          TFNFOwogICAgcHJpbnRmKCJcbj09PSBmdXhpLWRpc3BsYXktZGlhZyAodD0ldXMpID09PVxuIiwgc2VjKTsKICAgIHByaW50Zigi
+          ZGlzcGxheTogc3RhZ2U9JXUgbWV0YT0lZCBpbml0PSV1IHN1cmY9JWQvJXUgZHQ9JXUgcHJvYmU9JXUgc3RhcnQ9JXUgc2NhbGU9
+          JWQgeGZlcj0ldVxuIiwKICAgICAgICAgICBuYXRpdmVfbGVnYWN5X3N0YWdlLCBuYXRpdmVfbGVnYWN5X21ldGFfc3RhdHVzLCBu
+          YXRpdmVfbGVnYWN5X2luaXRfcmVzdWx0LAogICAgICAgICAgIG5hdGl2ZV9sZWdhY3lfc3VyZmFjZV9zdGF0dXMsIG5hdGl2ZV9s
+          ZWdhY3lfc3VyZmFjZV9mb3VuZCwgbmF0aXZlX2xlZ2FjeV9kdF9hdHRhY2hlZCwKICAgICAgICAgICBuYXRpdmVfbGVnYWN5X3By
+          b2JlX21hdGNoLCBuYXRpdmVfbGVnYWN5X3N0YXJ0X3Jlc3VsdCwgbmF0aXZlX2xlZ2FjeV91bml0X3NjYWxlX3N0YXR1cywKICAg
+          ICAgICAgICBuYXRpdmVfbGVnYWN5X3RyYW5zZmVyX2NhbGxzKTsKICAgIHByaW50ZigiYWtzOiBzdGFnZT0ldSBzdGF0dXM9MHgl
+          eCBvcGVucz0ldSBjYWxscz0ldSB8IHdhdGNoZG9nX3BvbGljeT0lZFxuIiwKICAgICAgICAgICBuYXRpdmVfa2V5ZXZlbnRzX3N0
+          YWdlLCAodW5zaWduZWQpbmF0aXZlX2tleWV2ZW50c19zdGF0dXMsCiAgICAgICAgICAgbmF0aXZlX2Frc19vcGVucywgbmF0aXZl
+          X2Frc19jYWxscywgc2hlbmdfd2F0Y2hkb2dfcG9saWN5X3N0YXR1cyk7CiAgICBwcmludGYoImdwdTogc3RhZ2U9MHgleCBtZXRh
+          bD0ldSBkb25lPSV1IGFkZG9uPSVkLzB4JXggYWRkb24yPSVkLzB4JXggemFwPSVkKCVkLCVkLCVkLCVkKVxuIiwKICAgICAgICAg
+          ICBuYXRpdmVfZ3B1X3Bvd2VyX3N0YWdlLCBuYXRpdmVfZ3B1X21ldGFsX3N0YWdlLCBuYXRpdmVfZ3B1X3Byb2JlX2RvbmUsCiAg
+          ICAgICAgICAgbmF0aXZlX2dwdV9hZGRvbl9zdGFnZSwgKHVuc2lnbmVkKW5hdGl2ZV9ncHVfYWRkb25fc3RhdHVzLAogICAgICAg
+          ICAgIG5hdGl2ZV9ncHVfYWRkb24yX3N0YWdlLCAodW5zaWduZWQpbmF0aXZlX2dwdV9hZGRvbjJfc3RhdHVzLAogICAgICAgICAg
+          IG5hdGl2ZV9ncHVfemFwWzBdLCBuYXRpdmVfZ3B1X3phcFsxXSwgbmF0aXZlX2dwdV96YXBbM10sIG5hdGl2ZV9ncHVfemFwWzVd
+          LCBuYXRpdmVfZ3B1X3phcFs3XSk7CiAgICBmb3IgKHVuc2lnbmVkIHNsb3QgPSAyOyBzbG90IDwgODsgKytzbG90KSB7CiAgICAg
+          ICAgaWYgKGJvb3RfcHJvZ3Jlc3NfZXh0W3Nsb3RdWzBdKSBwcmludGYoImdwdS1yb3dbJXVdOiAlLjQ3c1xuIiwgc2xvdCwgYm9v
+          dF9wcm9ncmVzc19leHRbc2xvdF0pOwogICAgfQogICAgY2hhciBwbVs3MjBdOwogICAgc25wcmludGYocG0sIHNpemVvZiBwbSwK
+          ICAgICAgICAgICAgICJzdGFnZT0ldSB4ZmVyPSV1IHdkPSVkIGdwdT0leC8ldS8ldSBhZGQ9JWQvJXgvJWQvJXggemFwPSVkLCVk
+          LCVkLCVkLCVkIHwgcjI9JS40N3MgfCByMz0lLjQ3cyB8IHI0PSUuNDdzIHwgcjU9JS40N3MgfCByNj0lLjQ3cyB8IHI3PSUuNDdz
+          IiwKICAgICAgICAgICAgIG5hdGl2ZV9sZWdhY3lfc3RhZ2UsIG5hdGl2ZV9sZWdhY3lfdHJhbnNmZXJfY2FsbHMsIHNoZW5nX3dh
+          dGNoZG9nX3BvbGljeV9zdGF0dXMsCiAgICAgICAgICAgICBuYXRpdmVfZ3B1X3Bvd2VyX3N0YWdlLCBuYXRpdmVfZ3B1X21ldGFs
+          X3N0YWdlLCBuYXRpdmVfZ3B1X3Byb2JlX2RvbmUsCiAgICAgICAgICAgICBuYXRpdmVfZ3B1X2FkZG9uX3N0YWdlLCAodW5zaWdu
+          ZWQpbmF0aXZlX2dwdV9hZGRvbl9zdGF0dXMsCiAgICAgICAgICAgICBuYXRpdmVfZ3B1X2FkZG9uMl9zdGFnZSwgKHVuc2lnbmVk
+          KW5hdGl2ZV9ncHVfYWRkb24yX3N0YXR1cywKICAgICAgICAgICAgIG5hdGl2ZV9ncHVfemFwWzBdLCBuYXRpdmVfZ3B1X3phcFsx
+          XSwgbmF0aXZlX2dwdV96YXBbM10sIG5hdGl2ZV9ncHVfemFwWzVdLCBuYXRpdmVfZ3B1X3phcFs3XSwKICAgICAgICAgICAgIGJv
+          b3RfcHJvZ3Jlc3NfZXh0WzJdLCBib290X3Byb2dyZXNzX2V4dFszXSwgYm9vdF9wcm9ncmVzc19leHRbNF0sCiAgICAgICAgICAg
+          ICBib290X3Byb2dyZXNzX2V4dFs1XSwgYm9vdF9wcm9ncmVzc19leHRbNl0sIGJvb3RfcHJvZ3Jlc3NfZXh0WzddKTsKICAgIHBh
+          bmljKCJGVVhJX0RJQUcgJXMiLCBwbSk7Cn0KCicnJwpzID0gc1s6c3RhcnRdICsgbmV3Zm4gKyBzW2VuZDpdCnAud3JpdGVfdGV4
+          dChzKQpwcmludCgncGF0Y2hlZCcsIHAsICdieXRlcycsIGxlbihzKSk=""").decode())
+          PY
+          grep -n 'fuxi-panic-diag\|FUXI_DIAG' package/LegacyDisplayProbe.cpp
       - name: r73 watchdog patch only (nonfatal panic; upstream BootWatchdogPolicy untouched)
         working-directory: UniXNU-fuxi
         run: |
