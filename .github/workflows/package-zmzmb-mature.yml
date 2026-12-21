@@ -61,6 +61,27 @@ jobs:
           PY
           grep -n 'qcom-usb\|"usb=1"' board.toml || true
           grep -n 'owned_memory_size\|first_lba\|last_lba\|root-partition' board.toml
+      - name: fix protectionBits display slot for latest main
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path('scripts/build-fuxi-legacy-display-27.py')
+          s = p.read_text()
+          anchor = "    'create_default_fb_surface': 'void create_default_fb_surface()',\n"
+          if "'protectionBits': 'uint64_t protectionBits()'" not in s:
+              assert anchor in s, 'display prototypes anchor not found'
+              s = s.replace(anchor, anchor + "    'protectionBits': 'uint64_t protectionBits()',\n", 1)
+              p.write_text(s)
+          fp = Path('scripts/legacy-display-24A446-v57ap.json')
+          j = json.loads(fp.read_text())
+          j['methods']['protectionBits'] = 263
+          j['names']['protectionBits'] = ['protectionBits_009974', 'Ev']
+          fp.write_text(json.dumps(j, indent=1) + '\n')
+          print('protectionBits -> slot 263 / diversity 0x3ede (protectionBits_009974)')
+          PY
+          grep -n "protectionBits" scripts/build-fuxi-legacy-display-27.py | head || true
       - uses: actions/checkout@v4
         with:
           repository: Mrioosts/UniXNU
