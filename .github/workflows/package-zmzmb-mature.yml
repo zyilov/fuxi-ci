@@ -1,4 +1,4 @@
-name: package-r80-mrio-full-8g
+name: package-r81-mrio-8g-fix
 
 # Standard UniXNU packaging workflow (docs/porting/packaging.md).
 # The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is
@@ -84,6 +84,39 @@ jobs:
           print(f'DRAM bank 1 0x200200000 -> 0x13FFFF000 ({n} site)')
           PY
           grep -n 'DRAM bank 1' "$f"
+      - name: fuxi 8+256 owned memory window (board.toml)
+        # r79 用的 Mrioosts/UniXNU-fuxi c000fde7 的 board.toml 按 12 GB 机型写了
+        # owned_memory_size = 0x200000000 (8 GiB)。DarwinBoot 的 handed-off "window"
+        # 就是这个值：退出 boot services 后 DarwinEnter 会把 [owned PA, owned PA+size)
+        # 逐 cache line dc civac 刷一遍再跳内核；8 GiB 窗口一路扫到 0xA00000000
+        # (这台 8+256 真实 System RAM 末尾 0x9FFFFF000 之后的第一页) 就 Synchronous
+        # external abort。改成 zmzmb 8+256 树里的 0x13FE00000 (~5 GiB)，并带上它
+        # 的 excluded/outside 表容量与 outside 保留段。
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, tomllib
+          p = pathlib.Path('board.toml')
+          text = p.read_text()
+          if 'owned_memory_size = 0x13FE00000' in text:
+              print('board.toml already has 8+256 owned_memory_size')
+              raise SystemExit(0)
+          new, n = re.subn(r'(?m)^owned_memory_size\s*=\s*0x200000000[ \t]*$', 'owned_memory_size = 0x13FE00000', text)
+          if n != 1:
+              raise SystemExit(f'owned_memory_size = 0x200000000 not found in board.toml (n={n})')
+          anchor = 'owned_memory_size = 0x13FE00000\n'
+          extra = anchor + ('owned_memory_excluded_ranges = 32\n'
+                            'owned_memory_outside_ranges = 16\n'
+                            'owned_memory_outside_reserved = ["0x880000000:0x4000"]\n')
+          new = new.replace(anchor, extra, 1)
+          p.write_text(new)
+          board = tomllib.loads(new)
+          adt = board['payload']['adt']
+          print('board.toml owned_memory_size ->', hex(adt['owned_memory_size']))
+          assert adt['owned_memory_size'] == 0x13FE00000
+          assert adt['owned_memory_excluded_ranges'] == 32
+          PY
+          grep -n 'owned_memory' board.toml
       - name: tools
         run: |
           if [ "${{ inputs.root_image_only }}" = "true" ]; then
