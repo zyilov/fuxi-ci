@@ -1,4 +1,4 @@
-name: package-r83-mrio-full-8g-fixed-window
+name: package-r84-mrio-appleid-8g-fixed-window
 
 # Standard UniXNU packaging workflow (docs/porting/packaging.md).
 # The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is
@@ -244,6 +244,69 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
           key: fuxi-os-assets-${{ inputs.os }}-v3
+      - name: restore redwood anisette arm64e cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/redwood-anisette
+          key: fuxi-redwood-anisette-arm64e-v1-${{ hashFiles('UniXNU-fuxi/scripts/build-fuxi-redwood-anisetted.py', 'UniXNU-fuxi/patches/apple-auth-store-v1-md.patch') }}
+      - name: build fuxi-anisetted (Redwood pure C++20 apple-auth + MbedTLS)
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 scripts/build-fuxi-redwood-anisetted.py \
+            --cache-dir .cache/redwood-anisette \
+            --output "$RUNNER_TEMP/fuxi-anisetted"
+      - name: check FairPlay SAP fp-engines config
+        id: fp-engines-check
+        if: ${{ !inputs.root_image_only }}
+        env:
+          FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
+        run: |
+          if [ -n "$FP_ENGINES_URL" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: restore unicorn ios dual-arch cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/unicorn-ios
+          key: fuxi-unicorn-ios-dual-v2-${{ hashFiles('UniXNU-fuxi/scripts/build-fuxi-sapd.py') }}
+      - name: restore aoskit x86_64 cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/aoskit
+          key: fuxi-aoskit-x86_64-v1-${{ hashFiles('UniXNU-fuxi/scripts/fetch-aoskit.py') }}
+      - name: build fuxi-sapd and stage on-device NAC AOSKit
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 scripts/fetch-aoskit.py \
+            --cache-dir .cache/aoskit \
+            --output "$RUNNER_TEMP/fp-engines"
+          python3 scripts/build-fuxi-sapd.py \
+            --cache-dir .cache/unicorn-ios \
+            --output "$RUNNER_TEMP/fuxi-sapd"
+      - name: stage optional FairPlay SAP libraries
+        if: ${{ !inputs.root_image_only && steps.fp-engines-check.outputs.enabled == 'true' }}
+        working-directory: UniXNU-fuxi
+        env:
+          FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="$RUNNER_TEMP/fp-engines-archive"
+          if [[ "$FP_ENGINES_URL" == https://api.github.com/* ]]; then
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "$FP_ENGINES_URL" -o "$archive"
+          elif [[ "$FP_ENGINES_URL" == https://github.com/* ]]; then
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$FP_ENGINES_URL" -o "$archive"
+          else
+            curl -fsSL "$FP_ENGINES_URL" -o "$archive"
+          fi
+          python3 scripts/extract-fp-engines.py "$archive" "$RUNNER_TEMP/fp-engines"
+          rm -f "$archive"
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -251,6 +314,15 @@ jobs:
           extra=()
           if [ "${{ inputs.root_image }}" = "true" ]; then
             extra+=(--keep-dmg)
+          fi
+          if [ -n "${{ inputs.absinthe_relay }}" ]; then
+            extra+=(--absinthe-relay "${{ inputs.absinthe_relay }}")
+          fi
+          if [ -f "$RUNNER_TEMP/fuxi-anisetted" ]; then
+            extra+=(--anisetted-bin "$RUNNER_TEMP/fuxi-anisetted")
+          fi
+          if [ -f "$RUNNER_TEMP/fuxi-sapd" ] && [ -d "$RUNNER_TEMP/fp-engines" ]; then
+            extra+=(--sapd-bin "$RUNNER_TEMP/fuxi-sapd" --fp-engines-dir "$RUNNER_TEMP/fp-engines")
           fi
           assets="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets"
           python3 scripts/build-fuxi-gpu-addon.py \
@@ -263,6 +335,7 @@ jobs:
             --audio \
             --bluetooth \
             --appsync \
+            --appleid \
             --os "${{ inputs.os }}" \
             --os-launchd-plist "$assets/os-launchd.plist" \
             --os-bluetoothd "$assets/bluetoothd" \
