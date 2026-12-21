@@ -55,11 +55,14 @@ jobs:
           p = Path('board.toml')
           s = p.read_text()
           assert '"qcom-usb-debug=1",' in s, 'qcom-usb-debug arg not found'
-          s = s.replace('  "qcom-usb-debug=1",\n', '  "usb=1",\n', 1)
+          s = s.replace('  "qcom-usb-debug=1",\n', '  "usb=1",\n  "use_contiguous_hint=0",\n', 1)
+          for drop in ['  "sched_preemption_disable_debug_mode=0",\n', '  "interrupt-masked-debug-mode=0",\n']:
+              assert drop in s, 'cmdline trim anchor not found: ' + drop
+              s = s.replace(drop, '', 1)
           p.write_text(s)
-          print('usb mode: apple usb=1')
+          print('usb mode: apple usb=1; use_contiguous_hint=0; trimmed debug-mode=0 args')
           PY
-          grep -n 'qcom-usb\|"usb=1"' board.toml || true
+          grep -n 'qcom-usb\|"usb=1"\|use_contiguous_hint\|debug_mode' board.toml || true
           grep -n 'owned_memory_size\|first_lba\|last_lba\|root-partition' board.toml
       - name: fix protectionBits display slot for latest main
         working-directory: UniXNU-fuxi
