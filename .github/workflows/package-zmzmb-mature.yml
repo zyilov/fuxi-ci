@@ -1,4 +1,4 @@
-name: package-r79-mrio-mature
+name: package-r80-mrio-full-8g
 
 # Standard UniXNU packaging workflow (docs/porting/packaging.md).
 # The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is
@@ -62,6 +62,28 @@ jobs:
           repository: Mrioosts/uefi-fuxi
           path: uefi-fuxi
           submodules: recursive
+      - name: fuxi 8+256 dram window
+        working-directory: uefi-fuxi
+        run: |
+          f=Platforms/Xiaomi/fuxiPkg/Library/MemoryMapLib/MemoryMapLib.c
+          python3 - "$f" <<'PY'
+          import re, sys
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          text = path.read_text()
+          # 上游按 12 GB 机型把 DRAM bank 1 写成 0x200200000，在这台 8+256 上越过
+          # System RAM 末尾。改成正好铺到末尾的 0x13FFFF000。
+          new, n = re.subn(r'(\{"DRAM bank 1",\s*0x8C0000000,\s*)0x200200000',
+                           r'\g<1>0x13FFFF000', text)
+          if n == 0:
+              if '0x13FFFF000' in text:
+                  print('DRAM bank 1 already 0x13FFFF000')
+                  raise SystemExit(0)
+              raise SystemExit('DRAM bank 1 pattern not found: upstream MemoryMapLib.c changed, inspect manually')
+          path.write_text(new)
+          print(f'DRAM bank 1 0x200200000 -> 0x13FFFF000 ({n} site)')
+          PY
+          grep -n 'DRAM bank 1' "$f"
       - name: tools
         run: |
           if [ "${{ inputs.root_image_only }}" = "true" ]; then
