@@ -46,7 +46,7 @@ jobs:
           # The old external overlay tgz URL is dead (403), so verify the in-tree layout
           # instead of downloading. board.toml is committed with the 8 GB window and the
           # dedicated 80 GiB unixnu partition bounds.
-      - name: select usb mode (apple usb=1) for package
+      - name: select diag usb serial (qcom-usb-debug=1) + data-reset + hwdt-boot
         if: ${{ inputs.apple_usb }}
         working-directory: UniXNU-fuxi
         run: |
@@ -55,13 +55,14 @@ jobs:
           p = Path('board.toml')
           s = p.read_text()
           assert '"qcom-usb-debug=1",' in s, 'qcom-usb-debug arg not found'
-          assert '"data-reset=1"' not in s.split('kernel_args = [', 1)[1].split(']', 1)[0], 'data-reset already present in kernel_args'
-          s = s.replace('  "qcom-usb-debug=1",\n', '  "usb=1",\n  "data-reset=1",\n  "use_contiguous_hint=0",\n', 1)
+          ka = s.split('kernel_args = [', 1)[1].split(']', 1)[0]
+          assert '"data-reset=1"' not in ka and '"use_contiguous_hint=0"' not in ka and '"fuxi-hwdt-boot=60"' not in ka, 'diag arg already present in kernel_args'
+          s = s.replace('  "qcom-usb-debug=1",\n', '  "qcom-usb-debug=1",\n  "data-reset=1",\n  "use_contiguous_hint=0",\n  "fuxi-hwdt-boot=60",\n', 1)
           for drop in ['  "sched_preemption_disable_debug_mode=0",\n', '  "interrupt-masked-debug-mode=0",\n']:
               assert drop in s, 'cmdline trim anchor not found: ' + drop
               s = s.replace(drop, '', 1)
           p.write_text(s)
-          print('usb mode: apple usb=1; use_contiguous_hint=0; trimmed debug-mode=0 args')
+          print('usb mode: qcom-usb-debug=1 serial; data-reset=1; use_contiguous_hint=0; fuxi-hwdt-boot=60; trimmed debug-mode=0 args')
           PY
           grep -n 'qcom-usb\|"usb=1"\|use_contiguous_hint\|debug_mode' board.toml || true
           grep -n 'owned_memory_size\|first_lba\|last_lba\|root-partition' board.toml
