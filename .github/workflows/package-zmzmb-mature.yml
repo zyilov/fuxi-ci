@@ -1,4 +1,4 @@
-name: package-r84-mrio-appleid-8g-fixed-window
+name: package-r85-mrio-appleid-8g-outside-memory
 
 # Standard UniXNU packaging workflow (docs/porting/packaging.md).
 # The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is
@@ -48,8 +48,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: Mrioosts/UniXNU-fuxi
-          ref: c000fde7e0669749c043a86d546123e6b0ab89d4
+          repository: zyilov/UniXNU-fuxi
+          ref: 9717b407e75364bfce15680cf3d98bb3b58d58ce
           path: UniXNU-fuxi
           submodules: recursive
       - uses: actions/checkout@v4
@@ -75,53 +75,44 @@ jobs:
           # System RAM 末尾。改成正好铺到末尾的 0x13FFFF000。
           new, n = re.subn(r'(\{"DRAM bank 1",\s*0x8C0000000,\s*)0x200200000',
                            r'\g<1>0x13FFFF000', text)
-          if n == 0:
-              if '0x13FFFF000' in text:
-                  print('DRAM bank 1 already 0x13FFFF000')
-                  raise SystemExit(0)
+          if n == 0 and '0x13FFFF000' not in text:
               raise SystemExit('DRAM bank 1 pattern not found: upstream MemoryMapLib.c changed, inspect manually')
-          path.write_text(new)
-          print(f'DRAM bank 1 0x200200000 -> 0x13FFFF000 ({n} site)')
+          text = new if n else text
+          # 8+256 还有一条 922 MiB 的低位高区 bank（0x880000000+0x39D00000，位于 DarwinBoot
+          # 5 GiB 窗口之外）：作为 Conventional 内存暴露给 DarwinBoot，由其经
+          # darwinboot-memory-outside 交给 XNU 采纳为 VM 内存。
+          if 'DRAM bank 1 low' not in text:
+              insert = ('  // 8+256 fuxi: 922 MiB high-DRAM run outside the 5 GiB window, adopted by XNU\n'
+                        '  {"DRAM bank 1 low",                0x880000000, 0x39D00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},\n')
+              text, k = re.subn(r'(?m)^(\s*\{"DRAM bank 1",\s*0x8C0000000,\s*0x13FFFF000)', insert + r'\1', text)
+              if k != 1:
+                  raise SystemExit(f'DRAM bank 1 low insert failed (k={k})')
+          path.write_text(text)
+          print('DRAM bank 1 -> 0x13FFFF000, DRAM bank 1 low 0x880000000+0x39D00000 added')
           PY
           grep -n 'DRAM bank 1' "$f"
-      - name: fuxi 8+256 owned memory window and 80GiB userdata bounds (board.toml)
+      - name: fuxi 8+256 outside memory board check (board.toml)
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY'
-          import pathlib, re, tomllib
-          p = pathlib.Path('board.toml')
-          text = p.read_text()
-          # Mrioosts fuxi's arm64e XNU series has no window-memory-excluded-ranges /
-          # window-outside-memory-adoption patches. Do NOT emit darwinboot-memory-excluded
-          # or darwinboot-memory-outside here: with an excluded table DarwinBoot's
-          # window-auto rounds the 5 GiB-4 KiB high bank up to 5 GiB (4 KiB past DRAM)
-          # and XNU ignores the excluded range, so it maps/allocates nonexistent RAM.
-          # Use the plain fixed window (0x13FE00000 = 5 GiB-2 MiB) that fits inside
-          # the 5 GiB high bank with a 2 MiB margin.
-          if 'owned_memory_size = 0x13FE00000' not in text:
-              new, n = re.subn(r'(?m)^owned_memory_size\s*=\s*0x200000000[ \t]*$',
-                               'owned_memory_size = 0x13FE00000', text)
-              if n != 1:
-                  raise SystemExit(f'owned_memory_size = 0x200000000 not found in board.toml (n={n})')
-              text = new
-          for key in ('owned_memory_excluded_ranges', 'owned_memory_outside_ranges', 'owned_memory_outside_reserved'):
-              text = re.sub(r'(?m)^' + key + r'\s*=.*\n', '', text)
-          # 8+256 机型 unixnu 专用 80 GiB 分区（sda33, 40879099..61850618）
-          text = re.sub(r'(?m)^first_lba\s*=\s*\d+\s*$', 'first_lba = 40879099', text, count=1)
-          text = re.sub(r'(?m)^last_lba\s*=\s*\d+\s*$', 'last_lba = 61850618', text, count=1)
-          p.write_text(text)
-          board = tomllib.loads(text)
+          import pathlib, tomllib
+          board = tomllib.loads(pathlib.Path('board.toml').read_text())
           adt = board['payload']['adt']
+          payload = board['payload']
           ud = board['userdata']
-          print('board.toml owned_memory_size ->', hex(adt['owned_memory_size']))
-          print('board.toml userdata ->', ud['first_lba'], ud['last_lba'])
+          print('owned_memory_size =', hex(adt['owned_memory_size']))
+          print('owned_memory_outside_ranges =', adt.get('owned_memory_outside_ranges'))
+          print('owned_memory_outside_reserved =', adt.get('owned_memory_outside_reserved'))
+          print('dram_size =', payload.get('dram_size'))
+          print('userdata =', ud['first_lba'], ud['last_lba'])
           assert adt['owned_memory_size'] == 0x13FE00000
           assert 'owned_memory_excluded_ranges' not in adt
-          assert 'owned_memory_outside_ranges' not in adt
-          assert 'owned_memory_outside_reserved' not in adt
+          assert adt.get('owned_memory_outside_ranges') == 64
+          assert adt.get('owned_memory_outside_reserved') == ['0x880000000:0x4000']
+          assert payload.get('dram_size') == '0x180000000'
           assert ud['first_lba'] == 40879099 and ud['last_lba'] == 61850618
           PY
-          grep -n 'owned_memory\|first_lba\|last_lba' board.toml
+          grep -n 'owned_memory\|first_lba\|last_lba\|dram_size' board.toml
       - name: tools
         run: |
           if [ "${{ inputs.root_image_only }}" = "true" ]; then
