@@ -54,7 +54,8 @@ jobs:
           submodules: recursive
       - uses: actions/checkout@v4
         with:
-          repository: Mrioosts/UniXNU
+          repository: zyilov/UniXNU
+          ref: bcb5d24b3b83e7d86a6e6a4cdd66747079ea0905
           path: UniXNU
           submodules: recursive
       - uses: actions/checkout@v4
