@@ -413,7 +413,7 @@ jobs:
           if len(cmdline) >= 1000:
               raise SystemExit(f'kernel_args too long with usb_debug: {len(cmdline)} >= 1000')
           PY
-      - name: r86 fps experiment kernel args (vsync 120)
+      - name: r87 fps + disable fuxi-stall-diag kernel args
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY'
@@ -427,7 +427,7 @@ jobs:
           if old_v not in text:
               raise SystemExit('Expected vsync=60 in board.toml kernel_args')
           text = text.replace(old_kt, '', 1)
-          text = text.replace(old_v, '  "vsync=120",\n  "vsync-fixed=1",\n', 1)
+          text = text.replace(old_v, '  "vsync=120",\n  "vsync-fixed=1",\n  "stall-diag=0",\n', 1)
           p.write_text(text)
           board = tomllib.loads(text)
           cmdline = ' '.join(board['payload']['kernel_args'])
@@ -435,7 +435,7 @@ jobs:
           print(cmdline)
           if len(cmdline) >= 1000:
               raise SystemExit(f'kernel_args too long: {len(cmdline)} >= 1000')
-          assert 'vsync=120' in cmdline and 'vsync-fixed=1' in cmdline
+          assert 'vsync=120' in cmdline and 'vsync-fixed=1' in cmdline and 'stall-diag=0' in cmdline
           PY
       - name: package
         if: ${{ !inputs.root_image_only }}
