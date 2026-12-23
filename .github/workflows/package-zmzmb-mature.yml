@@ -413,6 +413,30 @@ jobs:
           if len(cmdline) >= 1000:
               raise SystemExit(f'kernel_args too long with usb_debug: {len(cmdline)} >= 1000')
           PY
+      - name: r86 fps experiment kernel args (vsync 120)
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib
+          p = pathlib.Path('board.toml')
+          text = p.read_text()
+          old_kt = '  "kt_fixed_zones=120",\n'
+          old_v = '  "vsync=60",\n'
+          if old_kt not in text:
+              raise SystemExit('Expected kt_fixed_zones=120 in board.toml kernel_args')
+          if old_v not in text:
+              raise SystemExit('Expected vsync=60 in board.toml kernel_args')
+          text = text.replace(old_kt, '', 1)
+          text = text.replace(old_v, '  "vsync=120",\n  "vsync-fixed=1",\n', 1)
+          p.write_text(text)
+          board = tomllib.loads(text)
+          cmdline = ' '.join(board['payload']['kernel_args'])
+          print(f'fps experiment kernel_args={len(cmdline)}/1000 B')
+          print(cmdline)
+          if len(cmdline) >= 1000:
+              raise SystemExit(f'kernel_args too long: {len(cmdline)} >= 1000')
+          assert 'vsync=120' in cmdline and 'vsync-fixed=1' in cmdline
+          PY
       - name: package
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
