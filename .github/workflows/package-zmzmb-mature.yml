@@ -413,7 +413,7 @@ jobs:
           if len(cmdline) >= 1000:
               raise SystemExit(f'kernel_args too long with usb_debug: {len(cmdline)} >= 1000')
           PY
-      - name: r87 fps + disable fuxi-stall-diag kernel args
+      - name: r88 restore vsync=60 + lightweight GPU telemetry
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY'
@@ -427,15 +427,65 @@ jobs:
           if old_v not in text:
               raise SystemExit('Expected vsync=60 in board.toml kernel_args')
           text = text.replace(old_kt, '', 1)
-          text = text.replace(old_v, '  "vsync=120",\n  "vsync-fixed=1",\n  "stall-diag=0",\n', 1)
+          text = text.replace(old_v, '  "vsync=60",\n  "stall-diag=0",\n  "gpu-diag=5",\n', 1)
           p.write_text(text)
           board = tomllib.loads(text)
           cmdline = ' '.join(board['payload']['kernel_args'])
-          print(f'fps experiment kernel_args={len(cmdline)}/1000 B')
+          print(f'r88 kernel_args={len(cmdline)}/1000 B')
           print(cmdline)
           if len(cmdline) >= 1000:
               raise SystemExit(f'kernel_args too long: {len(cmdline)} >= 1000')
-          assert 'vsync=120' in cmdline and 'vsync-fixed=1' in cmdline and 'stall-diag=0' in cmdline
+          for arg in ('vsync=60', 'stall-diag=0', 'gpu-diag=5'):
+              assert arg in cmdline, arg
+          assert 'vsync=120' not in cmdline and 'vsync-fixed=1' not in cmdline
+
+          lp = pathlib.Path('package/LegacyDisplayProbe.cpp')
+          s = lp.read_text()
+          anchor = 'static void fuxiStallDiagThread(void *, wait_result_t) {'
+          if anchor not in s:
+              raise SystemExit('fuxiStallDiagThread anchor missing')
+          if 'fuxiGpuDiagThread' in s:
+              raise SystemExit('fuxiGpuDiagThread already present')
+          gpu_fn = """
+          static void fuxiGpuDiagThread(void *, wait_result_t) {
+              unsigned interval = 0;
+              if (!PE_parse_boot_argn("gpu-diag", &interval, sizeof(interval)) || !interval)
+                  thread_terminate(current_thread());
+              if (interval < 2) interval = 2;
+              if (interval > 60) interval = 60;
+              thread_set_thread_name(current_thread(), "fuxi-gpu-diag");
+              IOSleep(15000);
+              unsigned sec = 15;
+              for (;;) {
+                  const volatile uint32_t *d = native_legacy_direct;
+                  char gbuf[224];
+                  snprintf(gbuf, sizeof gbuf,
+                           "[fuxi-snap-gpu t=%us] dcvs L%u chg=%u err=%u busy=%u%% tb=%u wb=%u max=%uus@%uM | latch late=%u max=%uus avg=%uus fb=%u | e1 q=%llu fb=%llu cont=%llu/%lluus irq=%llu to=%llu | gq=%llu/%llu/%llu | flips=%u",
+                           sec,
+                           native_gpu_dcvs[1], native_gpu_dcvs[2], native_gpu_dcvs[3], native_gpu_dcvs[4],
+                           native_gpu_dcvs[13], native_gpu_dcvs[14],
+                           native_gpu_dcvs_windows[4], native_gpu_dcvs_windows[5],
+                           d[3], d[4], d[0] ? d[5] / d[0] : 0u, d[7],
+                           (unsigned long long)native_legacy_e1_stats[1], (unsigned long long)native_legacy_e1_stats[5],
+                           (unsigned long long)native_legacy_e1_stats[6], (unsigned long long)native_legacy_e1_stats[8],
+                           (unsigned long long)native_legacy_e1_stats[12], (unsigned long long)native_legacy_e1_stats[13],
+                           (unsigned long long)native_adreno_fence_wake[0], (unsigned long long)native_adreno_fence_wake[1],
+                           (unsigned long long)native_adreno_fence_wake[2], d[0]);
+                  printf("%s\\n", gbuf);
+                  IOSleep(interval * 1000u);
+                  sec += interval;
+              }
+          }
+
+          """
+          s = s.replace(anchor, gpu_fn + anchor, 1)
+          start_anchor = 'thread_t stallDiag = nullptr;\n                            if (kernel_thread_start(fuxiStallDiagThread, nullptr, &stallDiag) == KERN_SUCCESS)\n                                thread_deallocate(stallDiag);'
+          if start_anchor not in s:
+              raise SystemExit('stallDiag creation anchor missing')
+          start_new = start_anchor + '\n                            unsigned gpuDiagInterval = 0;\n                            PE_parse_boot_argn("gpu-diag", &gpuDiagInterval, sizeof(gpuDiagInterval));\n                            if (gpuDiagInterval) {\n                                thread_t gpuDiag = nullptr;\n                                if (kernel_thread_start(fuxiGpuDiagThread, nullptr, &gpuDiag) == KERN_SUCCESS)\n                                    thread_deallocate(gpuDiag);\n                            }'
+          s = s.replace(start_anchor, start_new, 1)
+          lp.write_text(s)
+          print('patched LegacyDisplayProbe.cpp: fuxiGpuDiagThread + boot arg gpu-diag')
           PY
       - name: package
         if: ${{ !inputs.root_image_only }}
