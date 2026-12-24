@@ -299,12 +299,12 @@ jobs:
           fi
           python3 scripts/extract-fp-engines.py "$archive" "$RUNNER_TEMP/fp-engines"
           rm -f "$archive"
-      - name: r89 restore r61h high-FPS GPU chain (kits + Metal addon)
+      - name: r91 keep high-FPS kits optimization + restore upstream Metal AttachmentUsage fix
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY'
           import pathlib
-          # r89: redo the GPU user-space chain from the r61h high-FPS baseline.
+          # r91: r89 high-FPS kit optimization + upstream Metal texture fix from the r61h high-FPS baseline.
           # Keep later non-GPU features (FairPlay/App Store, sensors, auto-lock, etc.).
 
           # 1) Adreno740 kits: restore the r61h default optimization (remove size-only -Oz).
@@ -315,35 +315,17 @@ jobs:
           k = k.replace("        '-Oz',\n", '', 1)
           kit.write_text(k)
           assert "'-Oz'" not in k
-          print('r89: adreno740 kits -Oz removed (restored r61h codegen optimization)')
+          print('r91: adreno740 kits -Oz removed (restored r61h codegen optimization)')
 
-          # 2) GPU addon Metal frontend: restore r61h texture descriptor behavior.
-          # Remove the post-r61h forced MTLTextureUsageRenderTarget injection in
-          # newTextureWithDescriptor and textureOnBuffer, while keeping the XR10 remap.
+          # 2) GPU addon Metal frontend: KEEP upstream post-r61h RenderTarget injection.
+          # r89 log showed repeated [fuxi-metal-refuse] AttachmentUsage refusals for
+          # BGRA8UnormSRGB / RGBA8Unorm in MapKit.SnapshotService and cameracaptured;
+          # restoring the upstream injection avoids those refused render encoders.
           gpu = pathlib.Path('scripts/build-fuxi-gpu-addon.py')
           s = gpu.read_text()
-          if 'textureOnBuffer' not in s:
-              raise SystemExit('expected textureOnBuffer anchor in gpu addon script')
-          # Replace new_tex_new block with the exact r61h definition.
-          a = s.index('                new_tex_new = (')
-          b = s.index('                if old_tex_new in updated:', a)
-          r61_new_tex_new = """                new_tex_new = (
-                              '- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {\\n'
-                              ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;\\n'
-                              ' if(fuxiNeedsXr10Remap() && descriptor.format>=552 && descriptor.format<=555)descriptor.format=MTLPixelFormatRGBA16Float;'
-                          )
-          """
-          s = s[:a] + r61_new_tex_new + s[b:]
-          # Remove the entire textureOnBuffer patch block added after r61h.
-          a = s.index('                old_tex_buf = (')
-          b = s.index('                old_rp_col = ', a)
-          s = s[:a] + s[b:]
-          if 'textureOnBuffer' in s:
-              raise SystemExit('textureOnBuffer patch still present')
-          if 'MTLTextureUsageRenderTarget;\n' in s:
-              raise SystemExit('forced RenderTarget injection still present')
-          gpu.write_text(s)
-          print('r89: gpu addon Metal texture path restored to r61h (no forced RenderTarget)')
+          if 'old_tex_buf = (' not in s or 'MTLTextureUsageRenderTarget' not in s:
+              raise SystemExit('expected upstream RenderTarget texture patch in gpu addon script')
+          print('r91: kept upstream MTLTextureUsageRenderTarget texture injection')
 
           # Verify all GPU boot args are still the exact r61h/high-FPS chain.
           import re
@@ -353,7 +335,7 @@ jobs:
                       'offline-mobile-graphics-load=1', 'offline-legacy-phase=4'):
               if arg not in bt:
                   raise SystemExit(f'missing GPU boot arg: {arg}')
-          print('r89: GPU boot args intact (gpu-power=9, gpu-owned-coherent=1, gpu-metal=1, fb-gpu=1, fb-bgra=1, dpu=2, dpu-scanout=2, gpu-dcvs=1, gpu-addon=1, vsync=60)')
+          print('r91: GPU boot args intact (gpu-power=9, gpu-owned-coherent=1, gpu-metal=1, fb-gpu=1, fb-bgra=1, dpu=2, dpu-scanout=2, gpu-dcvs=1, gpu-addon=1, vsync=60)')
           PY
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
@@ -469,7 +451,7 @@ jobs:
           if len(cmdline) >= 1000:
               raise SystemExit(f'kernel_args too long with usb_debug: {len(cmdline)} >= 1000')
           PY
-      - name: r90 enable vsync=120 + lightweight GPU telemetry
+      - name: r91 vsync=60 + lightweight GPU telemetry
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY'
@@ -483,17 +465,17 @@ jobs:
           if old_v not in text:
               raise SystemExit('Expected vsync=60 in board.toml kernel_args')
           text = text.replace(old_kt, '', 1)
-          text = text.replace(old_v, '  "vsync=120",\n  "stall-diag=0",\n  "gpu-diag=5",\n', 1)
+          text = text.replace(old_v, '  "vsync=60",\n  "stall-diag=0",\n  "gpu-diag=5",\n', 1)
           p.write_text(text)
           board = tomllib.loads(text)
           cmdline = ' '.join(board['payload']['kernel_args'])
-          print(f'r90 kernel_args={len(cmdline)}/1000 B')
+          print(f'r91 kernel_args={len(cmdline)}/1000 B')
           print(cmdline)
           if len(cmdline) >= 1000:
               raise SystemExit(f'kernel_args too long: {len(cmdline)} >= 1000')
-          for arg in ('vsync=120', 'stall-diag=0', 'gpu-diag=5'):
+          for arg in ('vsync=60', 'stall-diag=0', 'gpu-diag=5'):
               assert arg in cmdline, arg
-          assert 'vsync=60' not in cmdline and 'vsync-fixed=1' not in cmdline and 'kt_fixed_zones' not in cmdline
+          assert 'vsync=120' not in cmdline and 'vsync-fixed=1' not in cmdline
 
           lp = pathlib.Path('package/LegacyDisplayProbe.cpp')
           s = lp.read_text()
