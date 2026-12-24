@@ -469,7 +469,7 @@ jobs:
           if len(cmdline) >= 1000:
               raise SystemExit(f'kernel_args too long with usb_debug: {len(cmdline)} >= 1000')
           PY
-      - name: r88 restore vsync=60 + lightweight GPU telemetry
+      - name: r90 enable vsync=120 + lightweight GPU telemetry
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY'
@@ -483,17 +483,17 @@ jobs:
           if old_v not in text:
               raise SystemExit('Expected vsync=60 in board.toml kernel_args')
           text = text.replace(old_kt, '', 1)
-          text = text.replace(old_v, '  "vsync=60",\n  "stall-diag=0",\n  "gpu-diag=5",\n', 1)
+          text = text.replace(old_v, '  "vsync=120",\n  "stall-diag=0",\n  "gpu-diag=5",\n', 1)
           p.write_text(text)
           board = tomllib.loads(text)
           cmdline = ' '.join(board['payload']['kernel_args'])
-          print(f'r88 kernel_args={len(cmdline)}/1000 B')
+          print(f'r90 kernel_args={len(cmdline)}/1000 B')
           print(cmdline)
           if len(cmdline) >= 1000:
               raise SystemExit(f'kernel_args too long: {len(cmdline)} >= 1000')
-          for arg in ('vsync=60', 'stall-diag=0', 'gpu-diag=5'):
+          for arg in ('vsync=120', 'stall-diag=0', 'gpu-diag=5'):
               assert arg in cmdline, arg
-          assert 'vsync=120' not in cmdline and 'vsync-fixed=1' not in cmdline
+          assert 'vsync=60' not in cmdline and 'vsync-fixed=1' not in cmdline and 'kt_fixed_zones' not in cmdline
 
           lp = pathlib.Path('package/LegacyDisplayProbe.cpp')
           s = lp.read_text()
