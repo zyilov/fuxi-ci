@@ -299,7 +299,7 @@ jobs:
           fi
           python3 scripts/extract-fp-engines.py "$archive" "$RUNNER_TEMP/fp-engines"
           rm -f "$archive"
-      - name: r92 keep high-FPS kits + r61h newTexture + keep textureOnBuffer fix
+      - name: r93 keep upstream kits -Oz + r89 Metal path (no RenderTarget)
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY'
@@ -307,16 +307,7 @@ jobs:
           # r89: redo the GPU user-space chain from the r61h high-FPS baseline.
           # Keep later non-GPU features (FairPlay/App Store, sensors, auto-lock, etc.).
 
-          # 1) Adreno740 kits: restore the r61h default optimization (remove size-only -Oz).
-          kit = pathlib.Path('scripts/build-fuxi-adreno740-kits.py')
-          k = kit.read_text()
-          if "        '-Oz',\n" not in k:
-              raise SystemExit('expected -Oz in build-fuxi-adreno740-kits.py')
-          k = k.replace("        '-Oz',\n", '', 1)
-          kit.write_text(k)
-          assert "'-Oz'" not in k
-          print('r92: adreno740 kits -Oz removed (restored r61h codegen optimization)')
-
+          # 1) r93: keep upstream Adreno740 kits default (including -Oz); only revert RenderTarget injections.
           # 2) GPU addon Metal frontend: restore r61h texture descriptor behavior.
           # Remove the post-r61h forced MTLTextureUsageRenderTarget injection in
           # newTextureWithDescriptor and textureOnBuffer, while keeping the XR10 remap.
@@ -334,13 +325,16 @@ jobs:
                           )
           """
           s = s[:a] + r61_new_tex_new + s[b:]
-          # r92: KEEP the textureOnBuffer RenderTarget injection for surface-backed
-          # (IOSurface/video) textures, while newTextureWithDescriptor stays at the
-          # r61h behavior (r91 restoring both hung Douyin at launch splash).
-          if 'old_tex_buf = (' not in s or 'old_rp_col = ' not in s:
-              raise SystemExit('textureOnBuffer patch block missing')
+          # Remove the entire textureOnBuffer patch block added after r61h.
+          a = s.index('                old_tex_buf = (')
+          b = s.index('                old_rp_col = ', a)
+          s = s[:a] + s[b:]
+          if 'textureOnBuffer' in s:
+              raise SystemExit('textureOnBuffer patch still present')
+          if 'MTLTextureUsageRenderTarget;\n' in s:
+              raise SystemExit('forced RenderTarget injection still present')
           gpu.write_text(s)
-          print('r92: newTexture RenderTarget injection disabled; textureOnBuffer injection kept')
+          print('r93: gpu addon Metal path r89 (no forced RenderTarget); kits -Oz kept')
 
           # Verify all GPU boot args are still the exact r61h/high-FPS chain.
           import re
@@ -350,7 +344,7 @@ jobs:
                       'offline-mobile-graphics-load=1', 'offline-legacy-phase=4'):
               if arg not in bt:
                   raise SystemExit(f'missing GPU boot arg: {arg}')
-          print('r92: GPU boot args intact (gpu-power=9, gpu-owned-coherent=1, gpu-metal=1, fb-gpu=1, fb-bgra=1, dpu=2, dpu-scanout=2, gpu-dcvs=1, gpu-addon=1, vsync=60)')
+          print('r93: GPU boot args intact (gpu-power=9, gpu-owned-coherent=1, gpu-metal=1, fb-gpu=1, fb-bgra=1, dpu=2, dpu-scanout=2, gpu-dcvs=1, gpu-addon=1, vsync=60)')
           PY
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
@@ -466,7 +460,7 @@ jobs:
           if len(cmdline) >= 1000:
               raise SystemExit(f'kernel_args too long with usb_debug: {len(cmdline)} >= 1000')
           PY
-      - name: r92 vsync=60 + lightweight GPU telemetry
+      - name: r88 restore vsync=60 + lightweight GPU telemetry
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY'
@@ -484,7 +478,7 @@ jobs:
           p.write_text(text)
           board = tomllib.loads(text)
           cmdline = ' '.join(board['payload']['kernel_args'])
-          print(f'r92 kernel_args={len(cmdline)}/1000 B')
+          print(f'r88 kernel_args={len(cmdline)}/1000 B')
           print(cmdline)
           if len(cmdline) >= 1000:
               raise SystemExit(f'kernel_args too long: {len(cmdline)} >= 1000')
